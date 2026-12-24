@@ -77,6 +77,7 @@ pub(crate) mod photos;
 mod preview;
 mod reads;
 mod refresh_flash;
+mod repository;
 pub(crate) mod restore_undo;
 #[cfg(test)]
 pub(crate) use refresh_flash::TINT as REFRESH_TINT;
@@ -1255,6 +1256,8 @@ pub(crate) struct Explorer {
     preview_edge: preview::PaneEdge,
     /// Cloud sync states of the current folder (`explorer/cloud.rs`).
     pub(crate) cloud: cloud::CloudStates,
+    /// 当前窗格的版本控制状态和后台刷新任务，切换目录时丢弃。
+    repository: repository::RepositoryState,
     /// The window, pane, preview and column sizes the last render worked out (`view.rs` keeps
     /// them).
     pub(crate) measured: view::Measured,
@@ -1637,6 +1640,7 @@ impl Explorer {
             preview,
             preview_edge: preview::PaneEdge::default(),
             cloud: cloud::CloudStates::default(),
+            repository: repository::RepositoryState::default(),
             measured: view::Measured::new(),
             refresh_flash: refresh_flash::RefreshFlash::default(),
             show_loading: false,
