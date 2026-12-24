@@ -750,6 +750,14 @@ pub(super) static ROWS: &[Row] = &[
     )
     .holds(on_off!(folder_sizes)),
     Row::new(
+        (P::Browsing, G::Shown, 80),
+        "repository-badges",
+        "settings.repository_badges",
+        files::repository_badges,
+    )
+    .words(&["git", "svn", "subversion", "tortoisesvn"])
+    .holds(on_off!(repository_badges)),
+    Row::new(
         (P::Browsing, G::Clicking, 10),
         "single-click",
         "settings.single_click",

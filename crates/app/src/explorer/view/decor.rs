@@ -28,6 +28,7 @@ use super::super::Explorer;
 use super::super::cloud::States;
 use super::super::details::{link_arrow, with_link_badge};
 use super::super::ops::CutMarks;
+use super::super::repository::Status;
 use super::cells::{
     entry_icon, file_icon, folder_with_pictures, known_folder_icon, known_glyph, lists_shares,
     own_visual, with_app_badge,
@@ -62,6 +63,8 @@ pub(in crate::explorer) struct Marks {
     /// tile shows two lines of the name.
     pub(in crate::explorer) cut_off: Vec<bool>,
     pub(in crate::explorer) cloud: CloudMarks,
+    /// 仅当前目录下的条目可使用窗格缓存，避免把同名角标画到上级列或其他搜索范围。
+    pub(in crate::explorer) repository: bool,
     /// Which of them need a password to be taken out of their archive (empty outside of one).
     pub(in crate::explorer) locked: Vec<bool>,
     /// The words searched for, to mark in their names; `None` without a search.
@@ -138,6 +141,7 @@ pub(in crate::explorer) struct Decoration {
     shortcut: bool,
     app: Option<Arc<RenderImage>>,
     cloud: Option<CloudStatus>,
+    repository: Option<Status>,
     locked: bool,
     hidden: bool,
     cut: bool,
@@ -170,6 +174,7 @@ impl Explorer {
                 here.is_some_and(|p| self.in_cloud(p)),
                 self.cloud.snapshot(),
             ),
+            repository: true,
             locked: self.locked_flags(names),
             words: self.searched_words(),
         }
@@ -201,6 +206,7 @@ impl Explorer {
             known: self.known_folders(Some(root), hits, 0..hits.len(), cx),
             cut: self.hits_cut(root, hits, cx),
             cloud: CloudMarks::Found(here && self.in_cloud(root), self.cloud.snapshot()),
+            repository: here,
             words: self.searched_words(),
             // The icons are too small for an app's badge, as in the other rows.
             ..Marks::default()
@@ -302,6 +308,11 @@ impl Explorer {
             shortcut: entry.extension() == "lnk",
             app: marks.apps.get(k).cloned().flatten(),
             cloud: marks.cloud.of(entry),
+            repository: if marks.repository {
+                self.repository.status(&entry.name)
+            } else {
+                None
+            },
             locked: marks.locked.get(k).copied().unwrap_or(false),
             hidden: entry.dimmed(),
             cut: marks.cut.get(k).copied().unwrap_or(false),
@@ -427,9 +438,38 @@ impl Decoration {
             div()
                 .absolute()
                 .left(theme::s_6())
-                .bottom(theme::s_6())
+                .bottom(if self.repository.is_some() {
+                    theme::s_6() + theme::scaled_px(24.)
+                } else {
+                    theme::s_6()
+                })
                 .child(link_arrow(icon))
         })
+    }
+
+    /// 仓库状态在左下角，大小随图标缩放。已有快捷方式箭头时将它移到左上角。
+    pub(super) fn repository_badge(&self, icon: Pixels) -> Option<Div> {
+        let status = self.repository?;
+        #[cfg(test)]
+        self.drew(format!("repository: {status:?}"));
+        let (glyph, (fill, ink)) = match status {
+            Status::Clean => (Icon::RepositoryClean, theme::repository_clean()),
+            Status::Changed => (Icon::RepositoryChanged, theme::repository_changed()),
+            Status::Conflict => (Icon::RepositoryConflict, theme::repository_conflict()),
+        };
+        let side = (icon * 0.42)
+            .max(theme::scaled_px(10.))
+            .min(theme::scaled_px(24.));
+        Some(
+            div()
+                .absolute()
+                .left_0()
+                .bottom_0()
+                .size(side)
+                .rounded(side / 2.)
+                .bg(fill)
+                .child(svg().size(side).path(glyph.path()).text_color(ink)),
+        )
     }
 
     /// Whether it shows the icon in the file itself ([`ItemIcon::OwnIcon`]).
@@ -473,7 +513,15 @@ impl Decoration {
             ItemIcon::Target(target) => entry_icon(target, icon),
             ItemIcon::Type => entry_icon(entry, icon),
         };
-        let visual = if arrow {
+        let visual = if let Some(badge) = self.repository_badge(side) {
+            div()
+                .relative()
+                .flex_none()
+                .child(visual)
+                .children(arrow.then(|| link_arrow(side).bottom_auto().top_0()))
+                .child(badge)
+                .into_any_element()
+        } else if arrow {
             with_link_badge(visual, side)
         } else {
             visual

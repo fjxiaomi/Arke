@@ -363,6 +363,7 @@ dependencies = [
  "percent-encoding",
  "proptest",
  "raw-window-handle",
+ "roxmltree 0.21.2",
  "rust-i18n",
  "rust-i18n-support",
  "serde",
