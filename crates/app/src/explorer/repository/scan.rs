@@ -1,281 +1,221 @@
-//! 只在后台读取本地工作副本。命令失败或输出不完整时放弃该仓库的角标，避免误报为干净。
+//! 限制并发的后台任务。每个活跃目录持有一份可增量复用的索引，完成后交回等待事件的任务。
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use arke_core::entry::{Entry, EntryKind};
+use arke_core::fs::RealFs;
+use arke_core::vcs::{Compared, Scanner, Seen, Told, VcsStatus, watch_paths};
+use arke_core::{EntryKind, Fs};
 
-/// 顺序即目录汇总优先级，冲突不能被后读到的普通修改覆盖。
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+use super::watch::{Changes, Watches};
+use super::{Badges, Visible};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::explorer) enum Status {
     Clean,
     Changed,
     Conflict,
 }
 
-/// 键为相对当前浏览目录的路径，兼容详细信息视图中展开的多层行。
-pub(super) type Badges = HashMap<PathBuf, Status>;
-
-/// Git 工作树的标记也可以是指向实际管理目录的文件。
-#[derive(Clone, Copy)]
-enum Kind {
-    Git,
-    Svn,
-}
-
-/// 上级只需仓库根状态，普通浏览只需一层，展开树或搜索才需要逐条保留深层路径。
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Scope {
-    Root,
-    Children,
-    Tree,
-}
-
-fn root_at(dir: &Path) -> Option<Kind> {
-    if dir.join(".git").exists() {
-        Some(Kind::Git)
-    } else if dir.join(".svn/wc.db").is_file() {
-        Some(Kind::Svn)
-    } else {
-        None
+impl From<VcsStatus> for Status {
+    fn from(status: VcsStatus) -> Self {
+        match status {
+            VcsStatus::Unchanged => Self::Clean,
+            VcsStatus::Conflicted => Self::Conflict,
+            VcsStatus::Added | VcsStatus::Modified | VcsStatus::Untracked => Self::Changed,
+        }
     }
 }
 
-/// 进入管理目录后不再向上查找仓库，避免把版本库内部文件当成工作副本。
-fn administrative(path: &Path) -> bool {
-    path.file_name()
-        .is_some_and(|name| name == ".git" || name == ".svn")
+/// 全量结果替换旧表，增量结果只覆盖本轮触及的条目。暂时无法读取的沿用上次的状态。
+pub(super) struct Update {
+    names: Option<HashSet<Arc<str>>>,
+    items: Badges,
+    unread: Vec<Arc<str>>,
 }
 
-/// 仓库外也检查直属子文件夹，以便在上一级看到工作副本根目录的汇总。
-/// 切走或关闭开关时接收端被释放，后续子目录无需再启动命令。
-pub(super) fn scan(
-    dir: &Path,
-    entries: &[Entry],
-    nested: bool,
-    cancelled: impl Fn() -> bool,
-) -> (Badges, bool) {
-    if dir.ancestors().any(administrative) {
-        return (Badges::new(), false);
+impl Update {
+    pub(super) fn apply(mut self, badges: &mut Badges) {
+        for name in self.unread {
+            if let Some(&status) = badges.get(&name) {
+                self.items.insert(name, status);
+            }
+        }
+        if let Some(names) = self.names {
+            for name in names {
+                badges.remove(&name);
+            }
+            badges.extend(self.items);
+        } else {
+            *badges = self.items;
+        }
     }
-    let owner = dir
-        .ancestors()
-        .find_map(|root| root_at(root).map(|kind| (root, kind)));
-    let mut badges = Badges::new();
-    let mut watching = owner.is_some();
-    if let Some((root, kind)) = owner {
-        badges = read(
-            kind,
+}
+
+pub(super) enum Batch {
+    Progress(Badges),
+    Done(Box<Worker>, Option<Update>, Duration),
+}
+
+/// 同一份工作状态只在一个线程上使用，直到结果交回才能开始下次扫描。
+pub(super) struct Job {
+    worker: Box<Worker>,
+    tx: flume::Sender<Batch>,
+}
+
+impl Job {
+    pub(super) fn new(worker: Box<Worker>, tx: flume::Sender<Batch>) -> Self {
+        Self { worker, tx }
+    }
+
+    pub(super) fn cancelled(&self) -> bool {
+        self.tx.is_disconnected()
+    }
+
+    pub(super) fn run(mut self) {
+        let update = self.worker.read(&self.tx);
+        let retry = update.as_ref().is_none_or(|u| !u.unread.is_empty());
+        let delay = if retry {
+            3
+        } else if self.worker.watches.incomplete {
+            15
+        } else {
+            120
+        };
+        let _ = self
+            .tx
+            .send(Batch::Done(self.worker, update, Duration::from_secs(delay)));
+    }
+}
+
+pub(super) struct Worker {
+    dir: PathBuf,
+    pub(super) changes: Changes,
+    visible: Visible,
+    compared: Compared,
+    watches: Watches,
+    inside: bool,
+}
+
+impl Worker {
+    pub(super) fn new(dir: PathBuf, changes: Changes, visible: Visible) -> Box<Self> {
+        Box::new(Self {
             dir,
-            root,
-            if nested { Scope::Tree } else { Scope::Children },
-        )
-        .unwrap_or_default();
+            changes,
+            visible,
+            compared: Compared::for_badges(),
+            watches: Watches::default(),
+            inside: false,
+        })
     }
-    for entry in entries {
-        if cancelled() {
-            break;
-        }
-        let name = Path::new(&*entry.name);
-        if entry.kind != EntryKind::Dir || entry.is_cloud_placeholder() || administrative(name) {
-            continue;
-        }
-        let child = dir.join(name);
-        if let Some(kind) = root_at(&child) {
-            watching = true;
-            // 展开上一级中的仓库根时，子项也需要以浏览目录为基准的完整键。
-            let scope = if nested { Scope::Tree } else { Scope::Root };
-            let outer = badges.remove(name);
-            if let Some(states) = read(kind, &child, &child, scope) {
-                for (path, status) in states {
-                    if path.as_os_str().is_empty() {
-                        // 外层仓库的冲突优先于内层状态。
-                        badges.insert(
-                            name.to_owned(),
-                            if outer == Some(Status::Conflict) {
-                                Status::Conflict
-                            } else {
-                                status
-                            },
-                        );
-                    } else {
-                        badges.insert(name.join(path), status);
-                    }
+
+    /// 先监听后读取，避免首次扫描时遗漏修改。仓库外不递归监听整个磁盘。
+    fn reset(&mut self) {
+        self.compared = Compared::for_badges();
+        let mut watches = Watches::default();
+        let repo = watch_paths(&RealFs, &self.dir);
+        self.inside = repo.is_some();
+        watches.add(self.dir.clone(), self.inside, &self.changes, None);
+        if let Some((root, records)) = repo {
+            for path in records {
+                if !path.starts_with(&self.dir) {
+                    watches.records(&path, true, &self.changes);
                 }
             }
-        }
-    }
-    (badges, watching)
-}
-
-/// 仅从绝对的 PATH 目录选择程序，不在浏览的仓库里查找同名可执行文件。
-fn command(name: &str, dir: &Path) -> Option<Command> {
-    let program = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    let exe = std::env::split_paths(&std::env::var_os("PATH")?)
-        .filter(|p| p.is_absolute())
-        .map(|p| p.join(&program))
-        .find(|p| p.is_file())?;
-    let mut cmd = Command::new(exe);
-    cmd.current_dir(dir)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    crate::platform::sys::without_console(&mut cmd);
-    Some(cmd)
-}
-
-/// 客户端可能在失败前输出部分记录，必须先确认退出码。
-fn output(cmd: &mut Command) -> Option<Vec<u8>> {
-    let result = cmd.output().ok()?;
-    result.status.success().then_some(result.stdout)
-}
-
-/// 只读本地状态，不联系远端。仅需根目录汇总时跳过逐个列出干净文件。
-fn read(kind: Kind, dir: &Path, root: &Path, scope: Scope) -> Option<Badges> {
-    match kind {
-        Kind::Git => {
-            let mut git = command("git", dir)?;
-            git.env("GIT_NO_LAZY_FETCH", "1")
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .args(["--no-optional-locks", "-c", "core.fsmonitor=false"]);
-            // 浏览不应运行仓库配置的外部转换程序。保留过滤器名称，覆盖其执行入口。
-            let keys =
-                output(command("git", dir)?.args(["config", "--null", "--name-only", "--list"]))?;
-            for key in std::str::from_utf8(&keys).ok()?.split('\0') {
-                if key.starts_with("filter.")
-                    && (key.ends_with(".clean")
-                        || key.ends_with(".process")
-                        || key.ends_with(".required"))
-                {
-                    let value = if key.ends_with(".required") {
-                        "false"
-                    } else {
-                        ""
-                    };
-                    git.arg("-c").arg(format!("{key}={value}"));
-                }
+            // 上层的忽略规则可能改变本目录所有未跟踪条目的显示。
+            for parent in self
+                .dir
+                .ancestors()
+                .skip(1)
+                .take_while(|p| p.starts_with(&root))
+            {
+                watches.records(parent, false, &self.changes);
             }
-            // 禁用重命名折叠，使跨目录移动的两端都能向上汇总。
-            let changed = output(git.args([
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--no-renames",
-                if scope == Scope::Tree {
-                    "--untracked-files=all"
-                } else {
-                    "--untracked-files=normal"
-                },
-                "--ignore-submodules=all",
-                "--",
-                ".",
-            ]))?;
-            let tracked = if scope != Scope::Root {
-                output(command("git", dir)?.args([
-                    "--no-optional-locks",
-                    "-c",
-                    "core.fsmonitor=false",
-                    "ls-files",
-                    "--cached",
-                    "-z",
-                    "--",
-                    ".",
-                ]))?
-            } else {
-                Vec::new()
-            };
-            git_badges(&tracked, &changed, dir.strip_prefix(root).ok()?, scope)
         }
-        Kind::Svn => {
-            let mut svn = command("svn", dir)?;
-            svn.args(["status", "--xml", "--non-interactive", "--ignore-externals"]);
-            if scope != Scope::Root {
-                svn.arg("--verbose");
-            }
-            svn_badges(&output(svn.arg("."))?, scope)
-        }
+        self.watches = watches;
     }
-}
 
-/// 空路径保存整个工作副本的状态。删除的文件虽已不在列表中，仍要计入父目录。
-fn mark(badges: &mut Badges, path: &Path, status: Status, scope: Scope) {
-    let path = match scope {
-        Scope::Root => Path::new(""),
-        Scope::Children => path.iter().next().map_or(Path::new(""), Path::new),
-        Scope::Tree => path,
-    };
-    for item in path.ancestors() {
-        if let Some(old) = badges.get_mut(item) {
-            if *old >= status {
-                break;
-            }
-            *old = status;
-        } else {
-            badges.insert(item.to_owned(), status);
-        }
-    }
-}
-
-/// `ls-files` 相对命令所在目录，porcelain v1 始终相对仓库根。NUL 分隔可保留空格和换行。
-fn git_badges(tracked: &[u8], changed: &[u8], prefix: &Path, scope: Scope) -> Option<Badges> {
-    let mut badges = Badges::from([(PathBuf::new(), Status::Clean)]);
-    for name in tracked.split(|&c| c == 0).filter(|n| !n.is_empty()) {
-        mark(
-            &mut badges,
-            Path::new(std::str::from_utf8(name).ok()?),
-            Status::Clean,
-            scope,
-        );
-    }
-    for row in changed.split(|&c| c == 0).filter(|r| !r.is_empty()) {
-        let [x, y, b' ', name @ ..] = row else {
+    fn read(&mut self, tx: &flume::Sender<Batch>) -> Option<Update> {
+        let stale = || tx.is_disconnected();
+        let names = self.changes.take();
+        if names.as_ref().is_some_and(HashSet::is_empty) {
             return None;
-        };
-        let status = match [*x, *y] {
-            [b'!', b'!'] => continue,
-            [b'U', _] | [_, b'U'] | [b'A', b'A'] | [b'D', b'D'] => Status::Conflict,
-            _ => Status::Changed,
-        };
-        let path = Path::new(std::str::from_utf8(name).ok()?)
-            .strip_prefix(prefix)
-            .ok()?;
-        mark(&mut badges, path, status, scope);
-    }
-    Some(badges)
-}
-
-/// SVN 的内容、属性和树冲突独立报告，XML 解析同时还原文件名中的转义字符。
-fn svn_badges(xml: &[u8], scope: Scope) -> Option<Badges> {
-    let doc = roxmltree::Document::parse(std::str::from_utf8(xml).ok()?).ok()?;
-    if !doc.root_element().has_tag_name("status") {
-        return None;
-    }
-    let mut badges = Badges::from([(PathBuf::new(), Status::Clean)]);
-    for node in doc.descendants().filter(|n| n.has_tag_name("wc-status")) {
-        let name = node.parent()?.attribute("path")?;
-        let item = node.attribute("item")?;
-        let props = node.attribute("props");
-        let status = if item == "conflicted"
-            || props == Some("conflicted")
-            || node.attribute("tree-conflicted") == Some("true")
-        {
-            Status::Conflict
-        } else if matches!(item, "ignored" | "external") {
-            continue;
-        } else if item == "normal" && props != Some("modified") {
-            Status::Clean
+        }
+        if names.is_none() {
+            self.reset();
+        }
+        let mut entries = if let Some(changed) = &names {
+            let mut entries = Vec::with_capacity(changed.len());
+            for name in changed {
+                match RealFs.stat(&self.dir.join(&**name)) {
+                    Ok(entry) => entries.push(entry),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return None,
+                }
+            }
+            entries
         } else {
-            Status::Changed
+            RealFs
+                .read_dir(&self.dir)
+                .ok()?
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?
         };
-        let path = Path::new(name);
-        mark(
-            &mut badges,
-            path.strip_prefix(".").unwrap_or(path),
-            status,
-            scope,
-        );
+        if stale() {
+            return None;
+        }
+        let visible = self.visible.lock().clone();
+        entries.sort_by_key(|entry| (!visible.contains(&entry.name), entry.kind == EntryKind::Dir));
+        let mut progress = Badges::new();
+        let mut last = Instant::now();
+        let mut tell = |told: Told<'_>| match told {
+            Told::Own(roots) => {
+                // 在读取子仓库前启动监听，深层变化只刷新对应的仓库根图标。
+                for root in roots {
+                    self.watches.add(
+                        self.dir.join(&**root),
+                        true,
+                        &self.changes,
+                        Some(Arc::clone(root)),
+                    );
+                }
+            }
+            Told::Is(name, status) => {
+                progress.insert(Arc::clone(name), status.into());
+                if !self.inside
+                    || progress.len() == 512
+                    || last.elapsed() >= Duration::from_millis(50)
+                {
+                    let _ = tx.send(Batch::Progress(std::mem::take(&mut progress)));
+                    last = Instant::now();
+                }
+            }
+        };
+        let cached = if self.inside && names.is_some() {
+            self.compared
+                .recheck(&RealFs, &self.dir, &entries, &stale, &mut tell)
+        } else {
+            None
+        };
+        let scan = match cached {
+            Some(scan) => scan,
+            None => Scanner::new(&RealFs, &mut self.compared, &stale)
+                .scan(&self.dir, &entries, &|_| Seen::New, &mut tell)
+                .ok()?,
+        };
+        let items = scan
+            .items
+            .into_iter()
+            .map(|(name, status)| (name, status.into()))
+            .collect();
+        Some(Update {
+            names,
+            items,
+            unread: scan.unread,
+        })
     }
-    Some(badges)
 }
 
 #[cfg(test)]
