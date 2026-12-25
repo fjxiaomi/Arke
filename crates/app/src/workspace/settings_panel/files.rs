@@ -90,6 +90,14 @@ on_off_row!(
     "folder-sizes",
     folder_sizes
 );
+on_off_row!(
+    repository_badges,
+    Icon::Compare,
+    t!("settings.repository_badges"),
+    Some(t!("settings.repository_badges_desc")),
+    "repository-badges",
+    repository_badges
+);
 
 /// "Show thumbnails"; network locations have a line of their own under it.
 pub(super) fn thumbnails(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {

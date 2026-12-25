@@ -637,3 +637,51 @@ fn only_what_is_shown_of_the_words_is_marked(cx: &mut TestAppContext) {
         cx.simulate_keystrokes("escape");
     }
 }
+
+/// 使用本地临时仓库验证后台读取、各视图绘制、深层变更刷新和关闭开关清除角标。
+#[gpui::test]
+#[ignore = "需要本机 Git"]
+fn repository_badges_follow_the_setting_and_nested_changes(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let dir = root.to_str().unwrap();
+    let repo = root.join("AutoTest");
+    let sub = repo.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let mut git = std::process::Command::new("git");
+    assert!(
+        crate::platform::sys::without_console(&mut git)
+            .arg("init")
+            .arg(&repo)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        dir,
+        vec![Entry::new("AutoTest", EntryKind::Dir, 0, None, 0)],
+    );
+    let (view, cx) = setup(cx, fs, Arc::new(FakeShell::default()), dir);
+    wait_until(cx, &view, "load", loaded(dir));
+    assert!(with_mark(frame(cx), "repository: Clean").is_empty());
+    change_settings(cx, |s| s.repository_badges = true);
+    let wait = |cx: &mut VisualTestContext, status: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while with_mark(frame(cx), status) != ["AutoTest"] {
+            assert!(Instant::now() < deadline, "{status}");
+            cx.executor().advance_clock(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait(cx, "repository: Clean");
+    std::fs::write(sub.join("new.txt"), b"new\r\n").unwrap();
+    wait(cx, "repository: Changed");
+    for mode in [ViewMode::List, ViewMode::Icons, ViewMode::Photos] {
+        show(&view, cx, mode);
+        assert_eq!(with_mark(frame(cx), "repository: Changed"), ["AutoTest"]);
+    }
+    change_settings(cx, |s| s.repository_badges = false);
+    assert!(with_mark(frame(cx), "repository: Changed").is_empty());
+}

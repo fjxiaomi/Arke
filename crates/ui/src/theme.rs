@@ -1761,6 +1761,18 @@ pub fn link_edge() -> Rgba {
 pub fn link_arrow() -> Rgba {
     hex(0x0f8bdb)
 }
+/// 版本控制角标在各主题中保持固定的底色与符号色，便于在文件图标上辨认。
+pub const fn repository_clean() -> (Rgba, Rgba) {
+    (hex(0x168a36), hex(0xffffff))
+}
+/// 红底白色感叹号表示本地变更。
+pub const fn repository_changed() -> (Rgba, Rgba) {
+    (hex(0xd32f2f), hex(0xffffff))
+}
+/// 黄底深色叉号表示需要解决的冲突。
+pub const fn repository_conflict() -> (Rgba, Rgba) {
+    (hex(0xffce26), hex(0x422c00))
+}
 /// Cloud file available on this device (status icon, always paired with an icon).
 pub fn synced() -> Rgba {
     p().synced

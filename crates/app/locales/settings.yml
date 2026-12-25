@@ -4471,6 +4471,38 @@ settings.folder_sizes_desc:
   it: Solo unità locali
   pl: Tylko dyski lokalne
   uk: Лише локальні диски
+settings.repository_badges:
+  en: "Show Git and SVN status badges"
+  zh-TW: "顯示 Git 和 SVN 儲存庫狀態角標"
+  zh-CN: "显示 Git 和 SVN 仓库状态角标"
+  de: "Git- und SVN-Statussymbole anzeigen"
+  es: "Mostrar indicadores de estado de Git y SVN"
+  pt-BR: "Mostrar indicadores de status do Git e SVN"
+  ja: "Git と SVN の状態バッジを表示"
+  ru: "Показывать значки состояния Git и SVN"
+  fr: "Afficher les badges d’état Git et SVN"
+  ko: "Git 및 SVN 상태 배지 표시"
+  th: "แสดงป้ายสถานะ Git และ SVN"
+  vi: "Hiện biểu tượng trạng thái Git và SVN"
+  it: "Mostra indicatori di stato Git e SVN"
+  pl: "Pokazuj oznaczenia stanu Git i SVN"
+  uk: "Показувати позначки стану Git і SVN"
+settings.repository_badges_desc:
+  en: "Local folders only. Green means unchanged, red means changed, yellow means a conflict."
+  zh-TW: "僅限本機資料夾。綠色表示未變更，紅色表示有變更，黃色表示有衝突。"
+  zh-CN: "仅限本地文件夹。绿色表示无变化，红色表示有变化，黄色表示有冲突。"
+  de: "Nur lokale Ordner. Grün bedeutet unverändert, Rot geändert und Gelb Konflikt."
+  es: "Solo carpetas locales. Verde indica sin cambios, rojo cambios y amarillo conflictos."
+  pt-BR: "Apenas pastas locais. Verde indica sem alterações, vermelho alterações e amarelo conflitos."
+  ja: "ローカルフォルダーのみ。緑は変更なし、赤は変更あり、黄は競合を表します。"
+  ru: "Только локальные папки. Зелёный — без изменений, красный — изменения, жёлтый — конфликт."
+  fr: "Dossiers locaux uniquement. Vert pour les éléments inchangés, rouge pour les modifications et jaune pour les conflits."
+  ko: "로컬 폴더에서만 사용합니다. 녹색은 변경 없음, 빨간색은 변경, 노란색은 충돌을 나타냅니다."
+  th: "เฉพาะโฟลเดอร์ในเครื่อง สีเขียวคือไม่เปลี่ยนแปลง สีแดงคือมีการเปลี่ยนแปลง สีเหลืองคือมีข้อขัดแย้ง"
+  vi: "Chỉ áp dụng cho thư mục cục bộ. Xanh lá là không đổi, đỏ là có thay đổi, vàng là xung đột."
+  it: "Solo cartelle locali. Verde indica nessuna modifica, rosso modifiche e giallo conflitti."
+  pl: "Tylko foldery lokalne. Zielony oznacza brak zmian, czerwony zmiany, a żółty konflikt."
+  uk: "Лише локальні папки. Зелений означає відсутність змін, червоний — зміни, жовтий — конфлікт."
 settings.about:
   en: "About and updates"
   zh-TW: "關於與更新"

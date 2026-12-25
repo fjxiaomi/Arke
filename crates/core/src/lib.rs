@@ -157,6 +157,7 @@ pub mod tree;
 mod tree_watch;
 pub mod typeahead;
 pub mod url_shortcut;
+pub mod vcs;
 pub mod verify;
 pub mod watches;
 #[cfg(windows)]

@@ -139,6 +139,10 @@ icons![
     WinClose => "win-close",
     // Menu check mark
     Check => "check",
+    // 版本控制角标的小尺寸粗线条符号。
+    RepositoryClean => "repository-clean",
+    RepositoryChanged => "repository-changed",
+    RepositoryConflict => "repository-conflict",
     Settings => "settings",
     Menu => "menu",
     Sidebar => "sidebar",

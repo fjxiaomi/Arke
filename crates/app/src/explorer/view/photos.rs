@@ -430,6 +430,9 @@ impl Explorer {
             .map(|tile| decor.dress(tile))
             .child(body)
             .children(arrow)
+            .children(picture.and_then(|_| decor.repository_badge(icon)).map(|badge| {
+                badge.left(theme::s_6()).bottom(theme::s_6())
+            }))
             .child(selection_layer(state, radius, &group))
             .children(caption)
             .children(play)

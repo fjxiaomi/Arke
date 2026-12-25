@@ -1191,6 +1191,8 @@ pub(crate) struct Settings {
     pub(crate) double_click_up: bool,
     /// Compute folder sizes in the background (local disks only).
     pub(crate) folder_sizes: bool,
+    /// 仅在用户开启后读取本地 Git 或 SVN 工作副本状态。
+    pub(crate) repository_badges: bool,
     /// Treat dot-prefixed items (`.git`, `.vscode`) as hidden.
     pub(crate) hide_dotfiles: bool,
     /// Show protected system files (hidden + system). Hidden by default even when hidden items are shown.
@@ -1458,6 +1460,7 @@ impl Default for Settings {
             external_copy: String::new(),
             double_click_up: false,
             folder_sizes: true,
+            repository_badges: false,
             // As every Linux file manager does: the home folder is full of them.
             hide_dotfiles: cfg!(unix),
             show_protected: false,
@@ -3830,6 +3833,7 @@ mod tests {
         let mut s = Settings::default();
         s.toggle_pin(Path::new(r"C:\a"), &[]);
         s.density = Density::Compact;
+        s.repository_badges = true;
         save(&path, &s).unwrap();
         assert_eq!(load(&path), Some(s.clone()));
         // Old settings files with missing fields get defaults.
@@ -3837,6 +3841,7 @@ mod tests {
         let old = load(&path).unwrap();
         assert_eq!(old.pinned, [PathBuf::from(r"D:\x")]);
         assert_eq!(old.tab_layout, TabLayout::Vertical);
+        assert!(!old.repository_badges);
         assert!(
             old.show_extensions
                 && old.show_thumbnails
