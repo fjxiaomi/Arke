@@ -1191,7 +1191,7 @@ pub(crate) struct Settings {
     pub(crate) double_click_up: bool,
     /// Compute folder sizes in the background (local disks only).
     pub(crate) folder_sizes: bool,
-    /// 仅在用户开启后调用本机 Git 或 SVN，读取工作副本状态。
+    /// 仅在用户开启后读取本地 Git 或 SVN 工作副本状态。
     pub(crate) repository_badges: bool,
     /// Treat dot-prefixed items (`.git`, `.vscode`) as hidden.
     pub(crate) hide_dotfiles: bool,

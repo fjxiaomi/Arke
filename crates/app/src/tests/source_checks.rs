@@ -1783,6 +1783,10 @@ const NOT_DRAWN: &[(&str, &str)] = &[
         "the functions that drop the caches; never drawn",
     ),
     (
+        "explorer/repository.rs RepositoryCache",
+        "folder tasks notify every subscribed view through the shared entity",
+    ),
+    (
         "explorer/sizes.rs SizeCache",
         "folder sizes; results reach the lists through their own events",
     ),

@@ -213,6 +213,11 @@ impl FakeFs {
         self.state.lock().contents.insert(path.into(), bytes);
     }
 
+    /// 让已列出的文件临时不可读，用于模拟版本库记录正被其他程序占用。
+    pub fn clear_content(&self, path: impl AsRef<Path>) {
+        self.state.lock().contents.remove(path.as_ref());
+    }
+
     /// Makes every read of `path` sleep for `delay` first.
     pub fn set_delay(&self, path: impl Into<PathBuf>, delay: Duration) {
         self.state.lock().delays.insert(path.into(), delay);

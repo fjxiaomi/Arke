@@ -160,6 +160,8 @@ impl Explorer {
         icon: Pixels,
         cx: &mut Context<Self>,
     ) -> Marks {
+        self.repository
+            .shown(items.clone().filter_map(|i| entries.get(i)), cx);
         let apps = self.badges_for(entries, items.clone(), &images, icon, cx);
         let here = self.current_path();
         Marks {
@@ -200,6 +202,9 @@ impl Explorer {
         // "Search in this folder" looks in another folder than the one shown, and a search of the
         // whole PC has no root: no hit of theirs was scanned.
         let here = self.current_path() == Some(root);
+        if here {
+            self.repository.shown(hits.iter(), cx);
+        }
         Marks {
             images: self.hit_icons(root, hits, cx),
             targets: self.link_targets(Some(root), hits, 0..hits.len(), cx),
