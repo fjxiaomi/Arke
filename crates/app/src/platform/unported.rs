@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Systems Arke isn't ported to yet: stand-ins with the names and signatures the facades give on
 //! Windows, so the app builds there and the shared code stays honest. Nothing here works; a port
 //! replaces this module with one of its own beside `windows.rs`.

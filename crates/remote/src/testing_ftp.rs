@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! A small FTP server for tests: plain FTP on 127.0.0.1 over a folder, passive mode, with the
 //! listing layouts, name encodings and misbehaviours the client has to cope with.
 

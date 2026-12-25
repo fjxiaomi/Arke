@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Input method text in the file list: type-ahead in Chinese, Japanese or Korean, as in File
 //! Explorer. While the list has the keyboard it takes text input, so an input method composes
 //! there; what it composes shows in a small box under the cursor item and selects nothing, and

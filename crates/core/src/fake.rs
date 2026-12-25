@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! In-memory file system for tests. It can:
 //! - delay a directory (slow network drive)
 //! - hang a directory until `release` (disconnected SMB share)
@@ -213,7 +217,7 @@ impl FakeFs {
         self.state.lock().contents.insert(path.into(), bytes);
     }
 
-    /// 让已列出的文件临时不可读，用于模拟版本库记录正被其他程序占用。
+    /// Makes `read` of `path` fail until it has content again; it stays listed.
     pub fn clear_content(&self, path: impl AsRef<Path>) {
         self.state.lock().contents.remove(path.as_ref());
     }

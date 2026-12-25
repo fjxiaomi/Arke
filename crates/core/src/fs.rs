@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! File system abstraction. All directory I/O goes through `Fs`, so tests can swap in
 //! `FakeFs` with delays or permanent hangs.
 //!
@@ -366,6 +370,15 @@ pub fn is_network_path(path: &Path) -> bool {
         let _ = path;
         false
     }
+}
+
+/// Sets how the network shares of Windows' own file sharing are told from those of other network
+/// clients: `check` is given `\\server\share` or a drive (`Z:`), on a background thread. Only
+/// folders on Windows' own are asked what changed with the newer request that tells the details
+/// (see `winfs::share`).
+#[cfg(windows)]
+pub fn set_windows_share_check(check: fn(&Path) -> bool) {
+    crate::winfs::share::set_check(check);
 }
 
 /// Whether folders are listed the way they were before 0.14 (`ARKE_OLD_LISTING=1`): with

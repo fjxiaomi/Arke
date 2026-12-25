@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Recycle Bin (Arke's own page, opened from the sidebar in place of the pane).
 //!
 //! Lists the recycle bins of all drives: name, original location, deletion date, size. Restore or
@@ -28,6 +32,7 @@
 //! same keys, rectangle and menu as the rows; the header still sorts it.
 
 use std::cell::Cell;
+use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -51,7 +56,7 @@ use arke_core::filetype::{FileKind, kind_for_extension};
 use arke_core::filter::FieldMatch;
 use arke_core::format::{format_count, format_size};
 use arke_core::fs::{Fs, WatchEvent};
-use arke_core::sort::{MAX_SORT_KEYS, SortColumn};
+use arke_core::sort::{MAX_SORT_KEYS, NameKey, SortColumn};
 use arke_core::{Entry, EntryKind};
 
 use crate::a11y::A11yExt as _;
@@ -75,6 +80,9 @@ use crate::shell::{Access, ItemFailure, OpOutcome, OpProgress, RecycledItem, She
 use crate::theme::{self, UiFont as _};
 
 mod admin;
+mod held;
+
+pub(crate) use held::{BinHeld, bin_icon, follow_bin_held};
 
 /// Permanent delete's name in the operation center and its toast (locale key)
 const PURGE_VERB: &str = "op.delete_permanently";
@@ -197,16 +205,16 @@ const VIEW_KEY: &str = "shell:RecycleBinFolder";
 fn remembered_look(cx: &mut App) -> (ViewMode, IconSize) {
     let store = FolderViewStore::global(cx);
     let found = store.update(cx, |views, _| views.resolve(Path::new(VIEW_KEY)));
-    found.filter(|found| found.own).map_or_else(
+    found.map_or_else(
         || (ViewMode::Details, IconSize::default()),
         |found| {
             // Only the views the bin has; another one (an edited file) is Details.
-            let view = if found.view.view == ViewMode::Icons {
+            let view = if found.view == ViewMode::Icons {
                 ViewMode::Icons
             } else {
                 ViewMode::Details
             };
-            (view, found.view.icons)
+            (view, found.icons)
         },
     )
 }
@@ -345,6 +353,8 @@ pub(crate) struct RecycleBin {
     loaded: bool,
     /// `items` is a whole listing, not the first part of one still coming in or cut short.
     complete: bool,
+    /// Records the last whole listing couldn't read: items in the bin that the page can't show.
+    unreadable: usize,
     /// The listing running now, if any.
     listing: Option<Listing>,
     /// Why the bin couldn't be listed, shown in place of the list while it has no items.
@@ -446,7 +456,7 @@ type BinWatch = (PathBuf, Box<dyn Send>);
 
 /// What follows the bins' folders for changes the page didn't make (File Explorer, another
 /// program, another Arke window): a watch on each drive's bin folder, a count of the changes the
-/// watches heard, and the way to wake the page.
+/// watches heard, and the way to wake the page (or what draws the bin's icon, `held.rs`).
 #[derive(Clone)]
 struct Outside {
     fs: Arc<dyn Fs>,
@@ -459,6 +469,18 @@ struct Outside {
     heard: Arc<AtomicU64>,
     /// Wakes the page, which looks at `heard`.
     wake: flume::Sender<()>,
+}
+
+impl Outside {
+    /// Follows nothing until [`follow_bins`].
+    fn new(fs: Arc<dyn Fs>, wake: flume::Sender<()>) -> Self {
+        Self {
+            fs,
+            watches: Arc::default(),
+            heard: Arc::default(),
+            wake,
+        }
+    }
 }
 
 /// Whether a change in a watched folder is the bin's: an item (`$I` record, `$R` item) or a user's
@@ -585,8 +607,8 @@ struct Listing {
 /// What the listing thread sends the page.
 enum Listed {
     Items(Vec<RecycledItem>),
-    /// The listing ended: whole, or with why not.
-    Done(Result<(), String>),
+    /// The listing ended: whole, with the number of records it couldn't read, or with why not.
+    Done(Result<usize, String>),
 }
 
 /// The batches a listing sends the page are at least this far apart (but the first), so a big
@@ -628,7 +650,7 @@ impl Batcher {
 fn gather(
     first: Result<Listed, flume::RecvError>,
     rx: &flume::Receiver<Listed>,
-) -> (Vec<RecycledItem>, Option<Result<(), String>>) {
+) -> (Vec<RecycledItem>, Option<Result<usize, String>>) {
     let mut items = Vec::new();
     let mut next = first.ok();
     loop {
@@ -677,12 +699,7 @@ impl RecycleBin {
             }
         })
         .detach();
-        Outside {
-            fs,
-            watches: Arc::default(),
-            heard: Arc::default(),
-            wake,
-        }
+        Outside::new(fs, wake)
     }
 
     /// The page, listing the bin now. With `fs`, it follows the bins' folders for what others
@@ -733,6 +750,7 @@ impl RecycleBin {
             items: Vec::new(),
             loaded: false,
             complete: false,
+            unreadable: 0,
             listing: None,
             error: None,
             selected: BTreeSet::new(),
@@ -952,7 +970,7 @@ impl RecycleBin {
         &mut self,
         serial: u32,
         items: Vec<RecycledItem>,
-        done: Option<Result<(), String>>,
+        done: Option<Result<usize, String>>,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(listing) = self.listing.as_mut().filter(|l| l.serial == serial) else {
@@ -984,8 +1002,9 @@ impl RecycleBin {
             .is_some_and(|o| o.heard.load(Ordering::Relaxed) != self.read_at);
         self.loaded = true;
         match result {
-            Ok(()) => {
+            Ok(unreadable) => {
                 self.error = None;
+                self.unreadable = unreadable;
                 if let Some(items) = pending {
                     self.relist(|all| *all = items, cx);
                 }
@@ -1108,9 +1127,23 @@ impl RecycleBin {
 
     fn sort_items(&mut self) {
         let (column, ascending) = self.sort;
+        if column == Column::Name {
+            // The file list's order, with each name's key made once.
+            let key = |i: &RecycledItem| (NameKey::new(&i.name), i.name.clone());
+            if ascending {
+                self.items.sort_by_cached_key(key);
+            } else {
+                self.items.sort_by_cached_key(|i| {
+                    let (place, name) = key(i);
+                    (Reverse(place), name)
+                });
+            }
+            return;
+        }
         self.items.sort_by(|a, b| {
             let order = match column {
-                Column::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                // Sorted above.
+                Column::Name => std::cmp::Ordering::Equal,
                 Column::From => a.from.cmp(&b.from),
                 Column::Deleted => a.deleted.cmp(&b.deleted),
                 Column::Size => a.size.cmp(&b.size),
@@ -2016,6 +2049,7 @@ impl RecycleBin {
             .flex()
             .flex_col()
             .child(self.render_commands(cx))
+            .children(self.render_unreadable())
             .when(!self.items.is_empty(), |d| {
                 d.child(self.render_header(wide, cx))
             })
@@ -2052,6 +2086,11 @@ impl RecycleBin {
             return message(Icon::Trash, t!("recycle.loading").into_owned().into(), None);
         }
         if self.items.is_empty() {
+            // Not empty, when what it holds couldn't be read.
+            if self.unreadable > 0 {
+                let title = tn!("recycle.unreadable", self.unreadable);
+                return message(Icon::Trash, title.into_owned().into(), None);
+            }
             return message(
                 Icon::Trash,
                 t!("recycle.empty").into_owned().into(),
@@ -2233,6 +2272,36 @@ impl RecycleBin {
             .into_owned()
             .into(),
         }
+    }
+
+    /// How many items' records couldn't be read, on a line of its own under the command bar,
+    /// whose buttons leave no room for it beside the count. With no items at all it stands in
+    /// place of the list ([`Self::render_body`]).
+    fn render_unreadable(&self) -> Option<AnyElement> {
+        if self.unreadable == 0 || self.items.is_empty() {
+            return None;
+        }
+        let said: SharedString = tn!("recycle.unreadable", self.unreadable)
+            .into_owned()
+            .into();
+        Some(
+            div()
+                .id("recycle-unreadable")
+                .debug_selector(|| "recycle-unreadable".to_owned())
+                .a11y_text({
+                    let said = said.clone();
+                    move || said.to_string()
+                })
+                .flex_none()
+                .px(theme::s_20())
+                .py(theme::s_8())
+                .border_b_1()
+                .border_color(theme::line())
+                .text_size(theme::fs_12())
+                .text_color(theme::text_muted())
+                .child(said)
+                .into_any_element(),
+        )
     }
 
     /// Closes the error message; the keyboard on its Close goes back to the items.
@@ -3371,10 +3440,10 @@ mod tests {
         assert_eq!(done, None, "more to come");
 
         assert!(tx.send(Listed::Items(vec![item("c")])).is_ok());
-        assert!(tx.send(Listed::Done(Ok(()))).is_ok());
+        assert!(tx.send(Listed::Done(Ok(0))).is_ok());
         let (items, done) = gather(rx.recv(), &rx);
         assert_eq!(items, [item("c")]);
-        assert_eq!(done, Some(Ok(())));
+        assert_eq!(done, Some(Ok(0)));
 
         assert!(tx.send(Listed::Items(vec![item("d")])).is_ok());
         drop(tx);

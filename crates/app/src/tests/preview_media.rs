@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! GPUI tests for the preview and thumbnail additions of 0.8: PDF first pages as thumbnails, SVG
 //! and plain `.gz` previews, and the draggable boundary between the preview and its details.
 

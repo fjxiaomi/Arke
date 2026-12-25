@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! The List view (#364), as File Explorer's List: small icons and names running down a column and
 //! on into the next, the list scrolling sideways (the vertical wheel too), Left and Right between
 //! the columns, only the columns in view drawn, the marquee, dragging, and the view remembered per

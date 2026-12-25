@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! [`Portable`] over Windows Portable Devices (#292): the WPD API, Windows' own interface to
 //! phones and cameras over MTP. See `mtp.rs` for what it does and doesn't do, and `wpd/change.rs`
 //! for the changes (#737).

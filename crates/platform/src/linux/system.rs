@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! The small services Arke asks of the system: how kindly its threads and process treat the CPU
 //! and disk, its memory use, the power and network state that decide whether background work
 //! runs, a crash hook, the desktop's input and accent settings, and legacy text encodings.

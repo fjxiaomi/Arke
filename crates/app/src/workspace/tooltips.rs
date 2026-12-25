@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Tooltips: plain text below the pointer, or below a toolbar control, and hidden in a window
 //! while a sidebar menu is open there.
 
@@ -44,7 +48,7 @@ pub(crate) struct TooltipBelow {
 impl Render for TooltipBelow {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div().when(!tooltips_hidden(window), |d| {
-            d.pt(self.pad).child(tooltip_card(&self.text))
+            d.pt(self.pad).child(tooltip_text(&self.text))
         })
     }
 }
@@ -101,16 +105,31 @@ impl Render for Tooltip {
         // gpui puts a tooltip 1 px below the mouse, where the pointer's own arrow covers its
         // corner (#246). Like File Explorer's, it goes below the pointer instead.
         div().when(!tooltips_hidden(window), |d| {
-            d.pt(theme::POINTER_CLEARANCE).child(tooltip_card(&self.0))
+            d.child(below_pointer(tooltip_text(&self.0)))
         })
     }
 }
 
-/// The tooltip bubble itself. It fades in where it is, as quickly as a context menu (it only
-/// shows after the pointer rested, so nothing waits on it).
-fn tooltip_card(text: &SharedString) -> AnyElement {
-    // Tooltips lay out at minimum size (max_w has no effect), so long text gets an explicit width to wrap.
-    let long = text.chars().count() > 48;
+/// `card` far enough down for the pointer to leave it whole.
+pub(crate) fn below_pointer(card: AnyElement) -> gpui::Div {
+    div().pt(theme::POINTER_CLEARANCE).child(card)
+}
+
+/// The bubble with `text` alone in it, which the hint of a drag draws in too (`shelf_hint.rs`).
+pub(crate) fn tooltip_text(text: &SharedString) -> AnyElement {
+    tooltip_card(text.clone(), wraps_in_tooltip(text))
+}
+
+/// Tooltips lay out at minimum size (`max_w` has no effect), so a card with a line this long gets
+/// an explicit width to wrap in.
+pub(crate) fn wraps_in_tooltip(line: &str) -> bool {
+    line.chars().count() > 48
+}
+
+/// The tooltip bubble itself; `long` as [`wraps_in_tooltip`] says of its longest line. It fades in
+/// where it is, as quickly as a context menu (it only shows after the pointer rested, so nothing
+/// waits on it).
+pub(crate) fn tooltip_card(content: impl IntoElement, long: bool) -> AnyElement {
     let card = div()
         .debug_selector(|| "tooltip-card".to_owned())
         .px(theme::s_8())
@@ -122,7 +141,7 @@ fn tooltip_card(text: &SharedString) -> AnyElement {
         .ui_font()
         .text_size(theme::fs_12())
         .text_color(theme::text())
-        .child(text.clone());
+        .child(content);
     if !crate::motion::enabled() {
         return card.into_any_element();
     }

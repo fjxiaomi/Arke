@@ -12,6 +12,14 @@ Nothing unless you ask. This page lists what each choice changes and how it is u
   menu" one in your Start menu folder.
 - Passwords for SFTP, WebDAV and FTP locations go to Windows Credential Manager, and only when you tick
   "Remember".
+- Tags you put on a file or folder are kept in `%APPDATA%\Arke\tags.jsonl`, and their names and colors
+  with the item itself, so they are found again when another program moves it: on NTFS and ReFS drives
+  and most file servers in a stream beside its data, `arke.tags`, on Linux in the attribute
+  `user.xdg.tags`. The contents and the date modified stay as they are. Taking the last tag off takes
+  it away. Items of sync folders and online-only files get none. On a shared folder, others who look
+  for it can read it. It stays with tagged items after Arke is removed; other programs ignore it.
+  `tags.jsonl` also notes up to when each folder was looked through for files that came with tags, by
+  the number the drive has for the folder.
 
 ## The installer
 

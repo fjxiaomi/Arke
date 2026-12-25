@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! SFTP over SSH (russh). Connects with a timeout at every step, checks the host key against
 //! Arke's known_hosts, and signs in with a key file, a password or a running SSH agent
 //! (Windows OpenSSH agent or Pageant).
@@ -10,7 +14,7 @@ use arke_core::remote::RemoteUrl;
 use arke_core::{Entry, EntryKind};
 use parking_lot::Mutex;
 use russh::client::{self, Handle};
-use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::keys::{Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh_sftp::client::SftpSession;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::StatusCode;
@@ -34,6 +38,8 @@ pub(crate) struct SshAuth {
     pub(crate) secret: Option<String>,
     /// Private key in OpenSSH or PEM format.
     pub(crate) key_file: Option<PathBuf>,
+    /// The user allowed a server that proves its key with SHA-1 only.
+    pub(crate) allow_sha1: bool,
 }
 
 // The secret never appears in logs.
@@ -42,6 +48,7 @@ impl std::fmt::Debug for SshAuth {
         f.debug_struct("SshAuth")
             .field("secret", &self.secret.as_ref().map(|_| "***"))
             .field("key_file", &self.key_file)
+            .field("allow_sha1", &self.allow_sha1)
             .finish()
     }
 }
@@ -55,6 +62,32 @@ pub(crate) fn host_key(pattern: &str, key: &PublicKey) -> HostKey {
         algorithm: fields.next().unwrap_or_default().to_owned(),
         key: fields.next().unwrap_or_default().to_owned(),
         fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+    }
+}
+
+/// An RSA host key signed with SHA-1, as SSH names it.
+const SHA1_RSA: Algorithm = Algorithm::Rsa { hash: None };
+
+/// What to offer the server: as russh has it, with the SHA-1 signature (its last choice) only
+/// where the user allowed that.
+fn offered(allow_sha1: bool) -> russh::Preferred {
+    let mut offered = russh::Preferred::DEFAULT;
+    if !allow_sha1 {
+        offered.key.to_mut().retain(|key| *key != SHA1_RSA);
+    }
+    offered
+}
+
+/// Why the SSH handshake failed: a server left with nothing but the SHA-1 signature is one the
+/// user can allow.
+fn handshake_error(err: &russh::Error) -> RemoteError {
+    match err {
+        russh::Error::NoCommonAlgo {
+            kind: russh::AlgorithmKind::Key,
+            theirs,
+            ..
+        } if theirs.iter().any(|name| name == SHA1_RSA.as_str()) => RemoteError::OldHostKey,
+        _ => RemoteError::Server(err.to_string()),
     }
 }
 
@@ -153,16 +186,18 @@ pub(crate) async fn connect(
         inactivity_timeout: None,
         keepalive_interval: Some(Duration::from_secs(30)),
         keepalive_max: 3,
+        preferred: offered(auth.allow_sha1),
         ..client::Config::default()
     });
     timed(HANDSHAKE_TIMEOUT, async {
         let mut handle = match client::connect_stream(config, stream, handler).await {
             Ok(handle) => handle,
             Err(err) => {
-                return Err(refused
-                    .lock()
-                    .take()
-                    .unwrap_or_else(|| RemoteError::Server(err.to_string())));
+                let refused = refused.lock().take();
+                return Err(refused.unwrap_or_else(|| {
+                    log::info!("sftp: no handshake with {}: {err}", url.host_port());
+                    handshake_error(&err)
+                }));
             }
         };
         sign_in(&mut handle, &user, auth).await?;

@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Bringing the installed index in line with the rules when they change (exclusions, default
 //! exclusions added back, build folders skipped), without a rebuild ([`Index::align`]): at
 //! startup for a saved index that followed other rules, and while running when settings change.

@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Marquee selection: drag from empty list space (below or right of the rows, gaps in the grid) to
 //! select everything inside the box, in a folder's list or in search results. With Ctrl the
 //! selection from before the drag is kept and the box flips what it reaches, selecting unselected
@@ -8,6 +12,10 @@
 //! A selected row drags from anywhere on it (#973). The List view scrolls sideways, so a box
 //! dragged past its left or right edge scrolls it that way.
 //!
+//! A finger moving the way the list scrolls scrolls it. Any other way it is a press there, as in
+//! File Explorer (#2409): on a selected item it drags what is selected, anywhere else, an item
+//! that isn't selected included, it draws a marquee.
+//!
 //! The start point is kept in content coordinates (window minus scroll) so the box grows while
 //! scrolling. Drag events are registered with the window during paint so they arrive outside the
 //! list.
@@ -17,9 +25,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Bounds, Context, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, UniformListScrollHandle, Window, canvas, div, point, prelude::*,
-    px,
+    AnyElement, Axis, Bounds, Context, DispatchPhase, HitboxBehavior, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, TouchDragEvent, TouchPhase,
+    UniformListScrollHandle, Window, canvas, div, point, prelude::*, px,
 };
 
 use super::{Explorer, ViewMode, layout};
@@ -106,6 +114,10 @@ impl Explorer {
         if std::mem::take(&mut self.press.row) || !self.marquee_allowed() {
             return;
         }
+        // While a tag is stuck on items, a press beside them is a miss.
+        if super::tagging::carried(cx).is_some() {
+            return;
+        }
         // Presses in the levels above are not the current column's: no marquee, nothing cleared.
         if self.columns_active() && event.position.x < self.marquee_origin().x {
             return;
@@ -133,26 +145,47 @@ impl Explorer {
         cx.notify();
     }
 
+    /// Whether a finger that went down at `start` in the list and has moved `by` presses there
+    /// instead of scrolling (#2409): it moves a way the list doesn't scroll.
+    fn takes_finger(&self, start: Point<Pixels>, by: Point<Pixels>, cx: &Context<Self>) -> bool {
+        let axis = if by.x.abs() > by.y.abs() {
+            Axis::Horizontal
+        } else {
+            Axis::Vertical
+        };
+        // The levels above the column view's current column have no marquee.
+        let above = self.columns_active() && start.x < self.marquee_origin().x;
+        self.marquee_allowed()
+            && !above
+            && super::tagging::carried(cx).is_none()
+            && !self.finger_scrolls(axis)
+    }
+
     /// A left press on item `ix`'s row (`on_name`: on its name). When it lands on the row's blank
     /// space, returns the selection a marquee drawn from there starts from, as one from empty
     /// space does: the selection before the press with Ctrl, nothing without. `None`: the press
     /// is on the item (its icon or a text) or the item was selected already, and may drag it.
+    /// A finger that swiped (#2409) draws one from anywhere on an item that isn't selected.
     pub(super) fn blank_press_base(
         &self,
         ix: usize,
         on_name: bool,
         event: &MouseDownEvent,
         window: &Window,
+        cx: &Context<Self>,
     ) -> Option<Vec<Arc<str>>> {
-        let selected = self
-            .view()
-            .and_then(|v| v.get(ix).map(|e| self.selection.contains(&e.name)))
-            .unwrap_or(false);
-        if selected
-            || is_double_click(event.click_count)
-            || !self.marquee_allowed()
-            || !self.press_on_blank(ix, on_name, event.position, window)
-        {
+        let selected = if self.search.mode {
+            self.hit_ix_selected(ix)
+        } else {
+            self.view()
+                .and_then(|v| v.get(ix).map(|e| self.selection.contains(&e.name)))
+                .unwrap_or(false)
+        };
+        let blank = || {
+            crate::touch_hold::swiped(cx)
+                || self.press_on_blank(ix, on_name, event.position, window)
+        };
+        if selected || is_double_click(event.click_count) || !self.marquee_allowed() || !blank() {
             return None;
         }
         Some(if event.modifiers.control {
@@ -545,8 +578,22 @@ impl Explorer {
                 if bounds.replace(b).size.width != b.size.width {
                     crate::redraw::after_this_frame(window);
                 }
+                window.insert_hitbox(b, HitboxBehavior::Normal)
             },
-            move |_, (), window, _| {
+            move |_, hitbox, window, _| {
+                let target = this.clone();
+                window.on_mouse_event(move |e: &TouchDragEvent, phase, window, cx| {
+                    let by = e.position - e.start_position;
+                    // Offered as it goes down too, when it isn't known yet which way it moves.
+                    if phase == DispatchPhase::Bubble
+                        && e.phase == TouchPhase::Started
+                        && by != Point::default()
+                        && hitbox.is_hovered(window)
+                        && target.update(cx, |this, cx| this.takes_finger(e.start_position, by, cx))
+                    {
+                        crate::touch_hold::start_swipe(e, window, cx);
+                    }
+                });
                 if !active {
                     return;
                 }

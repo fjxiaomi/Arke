@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Single instance and background residency.
 //!
 //! The first Arke creates a named pipe and stays resident after its last window closes. Later
@@ -49,8 +53,9 @@ pub(crate) struct OpenRequest {
     /// A window of its own even in single window mode ("Open in new window", the jump list's
     /// New window)
     pub(crate) new_window: bool,
-    /// Asked for by the shell through the folder handler (`folder_com.rs`), not by a launch: only
-    /// for the log, which says where a window came from.
+    /// Asked for by the shell through the folder handler (`folder_com.rs`), not by a launch: the
+    /// log says where a window came from, and single window mode overrides `new_window` there
+    /// (`open_request::handle_open`).
     pub(crate) from_handler: bool,
 }
 
@@ -94,6 +99,11 @@ pub(crate) enum Request {
 /// The status byte that answers [`Request::Quit`] when file operations are running: Arke quits
 /// once they are done (#1078).
 pub(crate) const QUITS_LATER: u8 = 2;
+
+/// The status byte that answers [`Request::Quit`] while the update Arke started as administrator
+/// runs: Arke stays and starts the new version itself once that ends, so the installer that asked
+/// needn't wait for it to be gone (#2165).
+pub(crate) const STAYS_FOR_UPDATE: u8 = 3;
 
 /// What the resident process answers a request with.
 #[derive(Clone, Debug, PartialEq, Eq)]

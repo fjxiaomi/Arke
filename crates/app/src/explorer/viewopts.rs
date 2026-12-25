@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! View options flyout, opened from the chevron at the end of the view switcher (in split panes,
 //! where the switcher is hidden, from a button showing the current view). Like the Files app's
 //! layout flyout, it gathers everything about how the folder is shown:
@@ -32,7 +36,7 @@ use crate::workspace::TooltipBelowExt as _;
 
 /// Wide enough for the five layouts' names side by side.
 fn panel_w() -> gpui::Pixels {
-    crate::theme::scaled_px(320.)
+    crate::theme::width_for_text(320.)
 }
 
 /// The layouts, in the order the flyout and the view switcher show them.

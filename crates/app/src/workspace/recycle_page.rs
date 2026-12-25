@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Recycle Bin page. Opened from its row in the sidebar's pinned list; replaces the panes, like Settings.
 //! The page itself is in `recycle_bin.rs`; this handles open/close, the top bar, and yielding on navigation.
 

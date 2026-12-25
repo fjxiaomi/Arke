@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! GPUI tests for renaming mapped network drives and network places (`place_names.rs`,
 //! `workspace/place_rename.rs`): the menu entry, the box in the sidebar and on Home, F2, and the
 //! name showing wherever the drive's name does.

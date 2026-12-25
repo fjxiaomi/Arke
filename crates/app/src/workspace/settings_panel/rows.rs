@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! The rows and controls every settings page is built from: cards, groups, switches, dropdowns
 //! and expanders, drawn with `arke_ui::components`. Each row notes itself for the search as it is
 //! built (`search.rs`), and a row whose setting differs from its default puts its "↺" before its
@@ -69,7 +73,7 @@ pub(super) fn anim() -> Animation {
 pub(super) const LONG_LIST: usize = 12;
 /// Width of the font list, which shows a sample next to each name.
 pub(super) fn font_list_w() -> gpui::Pixels {
-    crate::theme::scaled_px(380.)
+    crate::theme::width_for_text(380.)
 }
 
 /// Context for drawing controls: the open dropdown, who to update, and the viewport size
@@ -119,6 +123,21 @@ pub(super) fn sub_row_with(
     desc: Option<Cow<'static, str>>,
     control: AnyElement,
 ) -> AnyElement {
+    sub_row_from(under_title(), title, desc, control)
+}
+
+/// Where a row under a card's title starts: below the title, past the icon.
+pub(super) fn under_title() -> gpui::Pixels {
+    theme::s_16() + icon_col() + theme::s_16()
+}
+
+/// [`sub_row_with`] starting at `left`, to line up with what is above it.
+pub(super) fn sub_row_from(
+    left: gpui::Pixels,
+    title: Cow<'static, str>,
+    desc: Option<Cow<'static, str>>,
+    control: AnyElement,
+) -> AnyElement {
     let a11y = crate::a11y::active();
     let title = SharedString::from(title.into_owned());
     let spoken = desc.as_ref().map(|d| SharedString::from(d.to_string()));
@@ -126,7 +145,7 @@ pub(super) fn sub_row_with(
     let reset = reset::take_reset(false);
     let row = div()
         .relative()
-        .pl(theme::s_16() + icon_col() + theme::s_16())
+        .pl(left)
         .pr(theme::s_16())
         .pb(theme::s_12())
         .flex()
@@ -147,7 +166,7 @@ pub(super) fn sub_row_with(
 /// less room.
 pub(super) fn command_field((input, focused): (&Entity<TextInput>, bool)) -> AnyElement {
     crate::components::field_frame(focused)
-        .w(theme::scaled_px(240.))
+        .w(theme::width_for_text(240.))
         .max_w_full()
         .child(input.clone())
         .into_any_element()
@@ -301,7 +320,7 @@ pub(super) fn row_over(
         .child(card(icon, title, desc, chosen))
         .child(
             div()
-                .pl(theme::s_16() + icon_col() + theme::s_16())
+                .pl(under_title())
                 .pr(theme::s_16())
                 .pb(theme::s_16())
                 .child(body),
@@ -576,7 +595,13 @@ fn choice_core<T: Copy + PartialEq + 'static>(
     let label_font = fonts.as_ref().and_then(|font| font(at));
     let view = ui.view.clone();
     let long = options.len() > LONG_LIST;
-    let button = crate::components::dropdown_button(id, label, label_font, open);
+    // A screen reader reads the option the keys are on, which is in another window.
+    let on = cursor
+        .filter(|_| crate::a11y::active())
+        .and_then(|ix| options.get(ix))
+        .map(|(_, label)| label.to_string());
+    let button = crate::components::dropdown_button(id, label, label_font, open)
+        .when_some(on, gpui::StatefulInteractiveElement::aria_value);
     // Hand the per-option actions to the keyboard handling: the open list's, and the closed
     // button's, whose arrow keys pick the neighbouring option as a Windows combo box does (#322).
     let appliers: std::rc::Rc<[Applier]> = options
@@ -917,21 +942,6 @@ pub(crate) fn switch(
     toggle: impl Fn(&mut Settings) + 'static,
 ) -> AnyElement {
     switch_with(id, on, toggle, (true, false))
-}
-
-/// [`switch`] that is greyed and does nothing while `usable` is false (not a Tab stop, read as
-/// unavailable). `on` is still what was chosen: the choice is kept for when it can be used again.
-pub(crate) fn switch_usable(
-    id: &'static str,
-    on: bool,
-    usable: bool,
-    toggle: impl Fn(&mut Settings) + 'static,
-) -> AnyElement {
-    crate::components::Switch::new(id, on)
-        .disabled(!usable)
-        .key_stop()
-        .on_toggle(move |_, _, cx| set(cx, &toggle))
-        .into_any_element()
 }
 
 /// [`switch`] that Tab doesn't stop at and a click doesn't focus, for a flyout over the folder:

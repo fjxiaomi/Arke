@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Virtual files dropped from other programs (#206).
 //!
 //! Some programs don't list files on disk when something is dragged out of them. They describe
@@ -1012,7 +1016,9 @@ impl<'a> Writer<'a> {
         // Two items of the same name (two attachments both called image001.png): numbered.
         let path = free_name(&parent.join(name));
         let written = match opened {
-            Opened::Bytes(bytes) => self.write_bytes(&path, &bytes),
+            Opened::Bytes(bytes) => self
+                .write_bytes(&path, &bytes)
+                .and_then(|()| all_there(bytes.len() as u64, item.size)),
             Opened::Stream => self.copy_stream(link, &path, item.size),
             Opened::Storage => self.save(link, &path),
         };
@@ -1052,11 +1058,18 @@ impl<'a> Writer<'a> {
 
     /// Copies the open stream into a new file, one read ahead of the writing ([`reader::AHEAD`]),
     /// in pieces sized by how fast the source answers ([`reader::ChunkSize`]).
+    ///
+    /// A read that gives nothing is the end. `S_FALSE` alone isn't: a remote control program's
+    /// stream says it with every read, however much is left, and its files came out as long as
+    /// the first one.
     fn copy_stream(&self, link: &Link, path: &Path, size: Option<u64>) -> Result<(), Stop> {
         let mut file = std::fs::File::create_new(path)?;
         let mut chunk = self.chunk.get().next_item();
         let mut spare: Vec<Vec<u8>> = Vec::with_capacity(reader::AHEAD);
         let (mut asked, mut on_the_way) = (0u64, 0usize);
+        let mut written = 0u64;
+        // The last read gave less than asked and said that was the end.
+        let mut said_end = false;
         loop {
             self.check_cancel()?;
             // Past the size the descriptor gave, a read is only asked to see the end, as the
@@ -1080,19 +1093,32 @@ impl<'a> Writer<'a> {
                 chunk.pin();
             }
             self.chunk.set(chunk);
-            done.hr.ok()?;
-            let bytes = done.buffer.get(..done.got).unwrap_or_default();
-            if !bytes.is_empty() {
-                file.write_all(bytes)?;
-                self.count(bytes.len());
+            if let Err(e) = done.hr.ok() {
+                self.check_cancel()?;
+                // Some streams fail a read past their end instead of giving nothing.
+                let whole = size.map_or(said_end, |size| written > 0 && written >= size);
+                if whole {
+                    log::debug!("a dropped file's stream failed a read past its end: {e}");
+                    break;
+                }
+                return Err(e.into());
             }
-            if bytes.is_empty() || done.hr == S_FALSE {
+            let bytes = done.buffer.get(..done.got).unwrap_or_default();
+            if bytes.is_empty() {
+                break;
+            }
+            file.write_all(bytes)?;
+            self.count(bytes.len());
+            written += bytes.len() as u64;
+            said_end = done.hr == S_FALSE && done.short();
+            // The stream and the descriptor agree: no read more just to see the end.
+            if said_end && size == Some(written) {
                 break;
             }
             spare.push(done.buffer);
         }
         file.flush()?;
-        Ok(())
+        all_there(written, size)
     }
 
     /// Has the source's thread save the open storage (an Outlook message) at `path`.
@@ -1122,6 +1148,18 @@ impl<'a> Writer<'a> {
         if self.by_bytes {
             self.progress.add_work_done(bytes);
         }
+    }
+}
+
+/// Whether all of a file arrived: `written` bytes, of the `size` its descriptor gave. A longer
+/// one is whole too, as not every source knows the size beforehand.
+fn all_there(written: u64, size: Option<u64>) -> Result<(), Stop> {
+    match size {
+        Some(size) if written < size => Err(Stop::Failed(PlatformError::VirtualShort {
+            got: written,
+            size,
+        })),
+        _ => Ok(()),
     }
 }
 

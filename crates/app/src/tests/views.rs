@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! GPUI tests for icon sizes (`explorer/icons.rs`) and the Details view tree
 //! (`explorer/tree.rs`).
 
@@ -784,15 +788,16 @@ fn tree_folder_menu_creates_inside_nested_folders(cx: &mut TestAppContext) {
     wait_until(cx, &view, "alpha listed", |v| view_names(v).len() == 5);
 
     // alpha\inner, collapsed: the group sits right under Open, as at the top of VS Code's menu,
-    // with "New file…" and "New folder…" in "New" (#190).
+    // with "New folder…" itself and "New file…" and it in "New" (#190).
     right_click(&view, cx, Some(1));
     let labels = menu_labels(&view, cx).unwrap();
     assert_eq!(
-        labels[..5],
+        labels[..6],
         [
             tr("menu.open"),
             tr("menu.open_in_new_tab"),
             "—".into(),
+            tr("menu.new_folder"),
             format!("{} ›", tr("menu.new")),
             tr("menu.search_in_folder"),
         ]

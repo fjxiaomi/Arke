@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! GPUI tests for Quick Look's wheel and zoom, its folder list, its arrow keys and its size.
 
 use super::*;
@@ -186,6 +190,40 @@ fn hold_to_toggle(cx: &mut VisualTestContext, view: &Entity<Explorer>, key: &'st
     assert!(!open(cx), "{key}: the repeats don't open it again");
 }
 
+/// #2700: Enter held down opens the file once, and a folder without what is in it then; the next
+/// press opens again. Each repeat opened the file, hundreds of times for a held or stuck key.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn a_held_enter_opens_once(cx: &mut TestAppContext) {
+    let shell = Arc::new(FakeShell::default());
+    let fs = held_keys_folder();
+    fs.insert_dir(r"C:\q\sub", vec![dir("deeper")]);
+    fs.insert_dir(r"C:\q\sub\deeper", Vec::new());
+    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\q");
+    wait_until(cx, &view, "load", loaded(r"C:\q"));
+    let file = Path::new(r"C:\q").join("a.txt");
+    view.update(cx, |v, cx| v.select_index(1, cx));
+    for times in 1..=2 {
+        cx.simulate_keystrokes("enter");
+        for _ in 0..3 {
+            repeat_of(cx, "enter");
+        }
+        wait_shell("the file opened", || shell.opened.lock().len() >= times);
+        cx.run_until_parked();
+        assert_eq!(*shell.opened.lock(), vec![file.clone(); times]);
+    }
+
+    view.update(cx, |v, cx| v.select_index(0, cx));
+    cx.simulate_keystrokes("enter");
+    wait_until(cx, &view, "the folder", loaded(r"C:\q\sub"));
+    view.update(cx, |v, cx| v.select_index(0, cx));
+    for _ in 0..3 {
+        repeat_of(cx, "enter");
+    }
+    let here = view.update(cx, |v, _| v.current_path().map(Path::to_path_buf));
+    assert_eq!(here.as_deref(), Some(Path::new(r"C:\q\sub")));
+}
+
 /// Space held down repeats: only the press itself opens or closes Quick Look, not the repeats
 /// after it, over a folder and a file, with the preview pane on or off (#1801). The keyboard
 /// reports a repeat as `is_held` (`gpui-pre-windows` `handle_keydown_msg`, bit 30 of the key
@@ -283,6 +321,38 @@ fn a_held_key_of_the_command_toggles_it_once_whichever_key_it_is(cx: &mut TestAp
     cx.run_until_parked();
     view.update(cx, |v, cx| v.select_index(1, cx));
     hold_to_toggle(cx, &view, "f3");
+}
+
+/// With Quick Look on another key, Space selects as in File Explorer: the first item, or the one
+/// the keyboard was on (#2327). In a name being typed it stays a letter.
+#[gpui::test]
+fn space_selects_once_quick_look_has_another_key(cx: &mut TestAppContext) {
+    let fs = held_keys_folder();
+    fs.add_file(Path::new(r"C:\q"), "b two.txt", 1);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\q");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\q"));
+    cx.update(|_, cx| {
+        crate::settings::SettingsStore::global(cx).update(cx, |s, cx| {
+            let keys = vec!["f3".to_owned()];
+            s.update(
+                |st| drop(st.shortcuts.insert("quick_look".to_owned(), keys)),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    let selected = |cx: &mut VisualTestContext| view.update(cx, |v, _| selected_names(v));
+    assert!(selected(cx).is_empty());
+    cx.simulate_keystrokes("space");
+    assert_eq!(selected(cx), ["sub"]);
+    cx.simulate_keystrokes("down escape");
+    assert!(selected(cx).is_empty());
+    cx.simulate_keystrokes("space");
+    assert_eq!(selected(cx), ["a.txt"], "where the keyboard was");
+    assert!(!view.update(cx, |v, _| v.quick_look.open));
+    cx.simulate_keystrokes("b space t");
+    assert_eq!(selected(cx), ["b two.txt"]);
 }
 
 /// Arrow keys held in Quick Look still step through the files, one for each repeat.

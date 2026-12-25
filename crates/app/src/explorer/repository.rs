@@ -192,6 +192,11 @@ pub(super) struct RepositoryState {
 }
 
 impl RepositoryState {
+    /// 本地目录启用角标时，由增量读取器独占版本状态，避免与名称后的标记重复扫描。
+    pub(super) fn active(&self) -> bool {
+        self.dir.is_some()
+    }
+
     pub(super) fn status(&self, name: &str) -> Option<Status> {
         let listing = self.levels.get(tree::parent(name).unwrap_or(""))?;
         listing.badges.borrow().get(tree::leaf(name)).copied()

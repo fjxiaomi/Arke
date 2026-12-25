@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Video thumbnails and audio files' cover art come from Windows (`IShellItemImageFactory`, the
 //! thumbnails File Explorer shows) and are asked for in a separate process, `arke.exe
 //! --thumb-host`, as are their details (frame size, length, bitrate) from the property system.

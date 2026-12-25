@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! GPUI tests for a tab following its folder when the folder, or one above it, is renamed
 //! (#690): in Properties, or in File Explorer. A deleted folder is not followed.
 
@@ -164,6 +168,10 @@ fn every_rename_is_followed_by_tabs_and_favorites(cx: &mut TestAppContext) {
                     s.pinned = vec![r"C:\a\x".into()];
                     let key = crate::place_names::key(Path::new(r"C:\a\x"));
                     s.favorite_names.insert(key, "Work".into());
+                    s.set_favorite_icon(
+                        Path::new(r"C:\a\x"),
+                        Some(PathBuf::from(r"C:\a\x\work.png")),
+                    );
                 },
                 cx,
             );
@@ -204,6 +212,11 @@ fn every_rename_is_followed_by_tabs_and_favorites(cx: &mut TestAppContext) {
             settings.favorites,
             Some(vec![now.join("sub"), PathBuf::from(r"C:\a")]),
             "a favorite inside it, {how}"
+        );
+        assert_eq!(
+            settings.favorite_icon(&now),
+            Some(now.join("work.png").as_path()),
+            "its icon, and the picture inside it, {how}"
         );
         let given = settings.favorite_names.get(&crate::place_names::key(&now));
         assert_eq!(given.map(String::as_str), Some("Work"), "its name, {how}");

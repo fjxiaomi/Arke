@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! GPUI tests: "Continue as administrator" after an operation was refused for lack of permission
 //! (#586). A copy, move or delete asks on its own card (its toast, and its row in the operation
 //! center); a rename asks in a dialog. The fake shell stands in for the system's permission prompt

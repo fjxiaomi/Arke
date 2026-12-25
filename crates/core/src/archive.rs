@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Archives: zip, tar and tar.gz in Rust; 7z in Rust (`sevenz`); RAR and tar.xz/.bz2/.zst through
 //! Windows' own libarchive (`system`). Background threads only (heavy file I/O).
 //!
@@ -22,6 +26,7 @@
 //! File names: valid UTF-8 is used as is, otherwise the caller's legacy decoder is used (the system
 //! ANSI code page on Windows), so names in old non-UTF-8 zips stay readable.
 
+use crate::sort::NameKey;
 use rust_i18n::t;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
@@ -51,7 +56,7 @@ mod zstd;
 pub use contents::{
     ArchiveNode, ArchiveStamp, ArchiveTotals, ArchiveTree, LeftOut, NodeId, TreeOptions, read_tree,
 };
-pub use edit::{ChangeOptions, ChangeSummary, Clash, ZipChange, change_zip};
+pub use edit::{ChangeOptions, ChangeSummary, Clash, ZipChange, change_zip, check_replaceable};
 #[cfg(all(test, windows))]
 pub(crate) use mark::stream as zone_stream;
 pub use mark::zone_of;
@@ -304,6 +309,40 @@ pub enum ArchiveError {
     /// The changed zip didn't read back as what it should be. The original is as it was.
     #[error("{}", t!("archive.check_failed"))]
     CheckFailed,
+}
+
+impl ArchiveError {
+    /// The error with `to` in place of `from` where it names something in there: what is made in
+    /// one folder on behalf of another is told of by the place the user knows.
+    #[must_use]
+    pub fn told_of(mut self, from: &Path, to: &Path) -> Self {
+        if let Self::Exists { path }
+        | Self::Create { path, .. }
+        | Self::Write { path, .. }
+        | Self::Read { path, .. } = &mut self
+            && let Ok(rest) = path.strip_prefix(from)
+        {
+            *path = if rest.as_os_str().is_empty() {
+                to.to_path_buf()
+            } else {
+                to.join(rest)
+            };
+        }
+        self
+    }
+
+    /// The system's error under it, if it comes from one.
+    #[must_use]
+    pub fn system_error(&self) -> Option<&io::Error> {
+        let mut at: Option<&(dyn std::error::Error + 'static)> = Some(self);
+        while let Some(error) = at {
+            if let Some(io) = error.downcast_ref::<io::Error>() {
+                return Some(io);
+            }
+            at = error.source();
+        }
+        None
+    }
 }
 
 /// Why an archive can't be changed. Display is the localized, user-facing message.
@@ -708,6 +747,9 @@ pub struct ExtractOptions<'a> {
     /// by entry on this thread. Other formats always use one. The caller passes more only where
     /// writing in parallel pays (solid-state drives).
     pub workers: usize,
+    /// Told of each file left alone because something by its name was there already, with the
+    /// path it was to have ([`ExtractSummary::skipped_existing`]), from the threads writing.
+    pub taken: Option<&'a (dyn Fn(&Path) + Sync)>,
 }
 
 /// Extracts into `dest`, creating it if needed. Files get the archive's mark of the web, if it has
@@ -878,7 +920,8 @@ enum Entry {
 /// Compresses `sources` (files and folders in one folder) into `dest` (.zip).
 ///
 /// - Writes to `dest.partial` and renames on success; deleted on cancel or failure, so no
-///   broken archive is left behind.
+///   broken archive is left behind. One already there, left by a crash, stays, and a number is
+///   added to the name.
 /// - Fails if `dest` exists (no overwrite); the caller picks a unique name first.
 /// - Links and junctions are skipped and counted, never followed (no whole drives or cycles).
 pub fn compress(
@@ -907,15 +950,19 @@ pub fn compress(
             path: dest.to_path_buf(),
         });
     }
-    let partial = dest.with_extension("zip.partial");
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&partial)
-        .map_err(|source| ArchiveError::Create {
-            path: partial.clone(),
-            source,
-        })?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let (partial, file) = edit::Temp::create(&options, |n| {
+        dest.with_extension(match n {
+            0 => "zip.partial".to_owned(),
+            n => format!("{n}.zip.partial"),
+        })
+    })
+    // Told by the name the user knows, not by the temporary one.
+    .map_err(|(_, source)| ArchiveError::Create {
+        path: dest.to_path_buf(),
+        source,
+    })?;
     let mut adding = Adding::new(total_size(&entries), opts);
     let result = write_zip(file, &entries, &mut adding);
     let summary = CompressSummary {
@@ -924,26 +971,19 @@ pub fn compress(
         skipped: (skipped.len() + adding.skipped.len()) as u64,
         cancelled: matches!(result, Ok(false)),
     };
-    match result {
-        Ok(true) => {
-            fs::rename(&partial, dest).map_err(|source| {
-                let _ = fs::remove_file(&partial);
-                ArchiveError::Create {
-                    path: dest.to_path_buf(),
-                    source,
-                }
-            })?;
-            Ok(summary)
+    if result? {
+        // Made meanwhile, as by another job for the same name.
+        if dest.exists() {
+            return Err(ArchiveError::Exists {
+                path: dest.to_path_buf(),
+            });
         }
-        Ok(false) => {
-            let _ = fs::remove_file(&partial);
-            Ok(summary)
-        }
-        Err(e) => {
-            let _ = fs::remove_file(&partial);
-            Err(e)
-        }
+        fs::rename(&partial.0, dest).map_err(|source| ArchiveError::Create {
+            path: dest.to_path_buf(),
+            source,
+        })?;
     }
+    Ok(summary)
 }
 
 /// How much content there is in `entries`.
@@ -1326,11 +1366,21 @@ impl ArchiveListing {
         }
         self.dirs += implied.len();
         self.items.extend(implied);
-        let mut keyed: Vec<(Vec<String>, ArchiveItem)> = self
+        // Each name's key is made once, however many paths it is in.
+        let mut made = std::collections::HashMap::<String, NameKey>::new();
+        let mut keyed: Vec<(Vec<NameKey>, ArchiveItem)> = self
             .items
             .into_iter()
             .map(|item| {
-                let parts = item.path.split('/').map(str::to_lowercase).collect();
+                let parts = item
+                    .path
+                    .split('/')
+                    .map(|part| {
+                        made.entry(part.to_owned())
+                            .or_insert_with(|| NameKey::new(part))
+                            .clone()
+                    })
+                    .collect();
                 (parts, item)
             })
             .collect();
@@ -1340,8 +1390,9 @@ impl ArchiveListing {
     }
 }
 
-/// Tree order of two archive items, given their lowercased path components.
-fn tree_cmp(a: &[String], x: &ArchiveItem, b: &[String], y: &ArchiveItem) -> std::cmp::Ordering {
+/// Tree order of two archive items, given the keys of their path components: folders first at
+/// each level, then by name as the file list has them.
+fn tree_cmp(a: &[NameKey], x: &ArchiveItem, b: &[NameKey], y: &ArchiveItem) -> std::cmp::Ordering {
     let x_raw: Vec<&str> = x.path.split('/').collect();
     let y_raw: Vec<&str> = y.path.split('/').collect();
     for (k, (pa, pb)) in a.iter().zip(b).enumerate() {
@@ -1350,7 +1401,7 @@ fn tree_cmp(a: &[String], x: &ArchiveItem, b: &[String], y: &ArchiveItem) -> std
         let b_dir = k + 1 < b.len() || y.is_dir;
         let order = b_dir
             .cmp(&a_dir)
-            .then_with(|| crate::sort::natural_cmp(pa, pb))
+            .then_with(|| pa.cmp(pb))
             .then_with(|| x_raw[k].cmp(y_raw[k]));
         if order.is_ne() {
             return order;
@@ -1912,7 +1963,12 @@ fn write_new_file(
     // create_new: atomic create-if-absent, never overwrites the user's file.
     let file = match File::options().write(true).create_new(true).open(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(Written::Exists),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if let Some(taken) = opts.taken {
+                taken(path);
+            }
+            return Ok(Written::Exists);
+        }
         Err(source) => {
             return Err(ArchiveError::Write {
                 path: path.to_path_buf(),
@@ -2455,6 +2511,7 @@ mod tests {
             password: None,
             // Big enough zips take the parallel path (`zip_parallel`).
             workers: 4,
+            taken: None,
         }
     }
 
@@ -2552,6 +2609,52 @@ mod tests {
         assert!(!dest2.exists() && !sb.0.join("cancelled.zip.partial").exists());
     }
 
+    /// What a crash left of an earlier try isn't in the way, and isn't deleted: nothing tells
+    /// that it is Arke's.
+    #[test]
+    fn a_partial_zip_left_behind_doesnt_stop_the_next() {
+        let sb = Sandbox::new("zip-left");
+        let source = sb.0.join("x.txt");
+        fs::write(&source, "xxx").unwrap();
+        let left = sb.0.join("x.zip.partial");
+        fs::write(&left, "half").unwrap();
+        let cancel = AtomicBool::new(false);
+        let opts = CompressOptions {
+            cancel: &cancel,
+            progress: &|_| {},
+            local_time: &fixed_local_time,
+        };
+        let dest = sb.0.join("x.zip");
+        assert_eq!(compress(&[source], &dest, &opts).unwrap().files, 1);
+        assert!(dest.exists());
+        assert_eq!(fs::read_to_string(&left).unwrap(), "half");
+        assert_eq!(fs::read_dir(&sb.0).unwrap().count(), 3, "no other is left");
+    }
+
+    /// A zip that another job made under the same name while this one was written isn't replaced.
+    #[test]
+    fn a_zip_made_meanwhile_is_not_replaced() {
+        let sb = Sandbox::new("zip-meanwhile");
+        let source = sb.0.join("x.txt");
+        fs::write(&source, "xxx").unwrap();
+        let dest = sb.0.join("x.zip");
+        let cancel = AtomicBool::new(false);
+        let opts = CompressOptions {
+            cancel: &cancel,
+            progress: &|_| {},
+            local_time: &|_| {
+                fs::write(&dest, "another").unwrap();
+                None
+            },
+        };
+        assert!(matches!(
+            compress(&[source], &dest, &opts),
+            Err(ArchiveError::Exists { path }) if path == dest
+        ));
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "another");
+        assert_eq!(fs::read_dir(&sb.0).unwrap().count(), 2, "no other is left");
+    }
+
     fn tree_paths(items: &[(&str, bool)]) -> Vec<String> {
         let listing = ArchiveListing {
             items: items
@@ -2607,6 +2710,15 @@ mod tests {
                 "Z.txt",
             ]
         );
+    }
+
+    /// Names in any script come in the file list's order, not by their code points.
+    #[test]
+    fn archive_names_are_in_the_file_list_s_order() {
+        let mut names = ["张.txt", "阿.txt", "李.txt", "a-c.txt", "ab.txt", "Å.txt"];
+        let ordered = tree_paths(&names.map(|name| (name, false)));
+        names.sort_by(|a, b| crate::sort::text_cmp(a, b));
+        assert_eq!(ordered, names);
     }
 
     #[test]

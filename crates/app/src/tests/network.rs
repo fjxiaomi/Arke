@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! GPUI tests: network drives, servers and remote locations.
 
 use super::screen::{Node, Screen};
@@ -405,6 +409,58 @@ fn a_login_windows_would_not_remember_still_connects(cx: &mut TestAppContext) {
         view.read_with(cx, |v, _| v.error.clone()),
         Some(t!("net.not_remembered", code = 5).into_owned())
     );
+}
+
+/// #2214: where shares are folders the system mounts (Linux, through gvfs), an address typed in
+/// the path bar opens in its share's folder once mounted; before, it asks to sign in, mounts the
+/// share and then opens the folder asked for in it.
+#[gpui::test]
+fn a_typed_share_is_mounted_and_opened_in_its_folder(cx: &mut TestAppContext) {
+    // Linux is where it is for: with the paths of the system the test runs on.
+    let [start, mounts, films] = if cfg!(windows) {
+        [r"C:\o", r"C:\mnt", r"C:\mnt\nas\media\films"]
+    } else {
+        ["/o", "/mnt", "/mnt/nas/media/films"]
+    };
+    let fs = FakeFs::new();
+    fs.insert_dir(start, vec![file("a.txt", 1)]);
+    fs.insert_dir(films, vec![file("clip.mp4", 1)]);
+    let shell = Arc::new(FakeShell::default());
+    *shell.smb_mounts.lock() = Some((PathBuf::from(mounts), Vec::new()));
+    let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), start);
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(start));
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+    super::screen::connect(cx);
+
+    cx.dispatch_action(FocusPathBar);
+    cx.simulate_input("smb://nas/media/films");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(ws.update(cx, |ws, _| ws.net_dialog_for_test()).is_some());
+    type_in(cx, &t!("net.user"), "bob");
+    type_in(cx, &t!("net.password"), "pw");
+    cx.simulate_keystrokes("enter");
+    wait_until(cx, &view, "the share's folder", loaded(films));
+    let asked = shell.net_connects.lock().clone();
+    assert_eq!(asked.len(), 1);
+    let parts = asked[0].share.to_str().and_then(arke_core::net::smb_parts);
+    assert_eq!(
+        parts.map(|(server, share, _)| (server, share)),
+        Some(("nas".into(), "media".into()))
+    );
+
+    // Mounted now: opened at once, in any case, without asking again.
+    view.update(cx, |v, cx| {
+        v.navigate(PathBuf::from(start), arke_core::NavKind::New, cx);
+    });
+    wait_until(cx, &view, "back", loaded(start));
+    cx.dispatch_action(FocusPathBar);
+    cx.simulate_input(r"\\NAS\Media\films");
+    cx.simulate_keystrokes("enter");
+    wait_until(cx, &view, "again", loaded(films));
+    assert_eq!(shell.net_connects.lock().len(), 1);
+    assert!(ws.update(cx, |ws, _| ws.net_dialog_for_test()).is_none());
 }
 
 /// Remote folders compare exactly (a server may tell `Docs` from `docs`), local ones ignoring

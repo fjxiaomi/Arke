@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Remote items dragged to programs that only take files with a path (#1433).
 //!
 //! A drag of remote items hands over their contents as virtual files ([`super::remote_clip`]),

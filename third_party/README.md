@@ -648,6 +648,14 @@ Zed's Windows platform crate (Apache-2.0), unchanged except for:
   one already reported that ends meanwhile is reported as cancelled before the next touch event,
   since the recognizer follows one touch at a time and would ignore the others while it waits.
   Touching an anchored popup doesn't activate it (`WM_POINTERACTIVATE`, as `WM_MOUSEACTIVATE`).
+  Drag out to other programs (#1621): `touch_contact` says where the followed finger is
+  (`GetPointerInfo`, so an end never heard of isn't believed), for the app's drop source, since
+  Windows' drag loop reads the mouse buttons. While `begin_modal_drag`'s loop runs, touch messages
+  are kept from GPUI (as `missed`) and set the mouse pointer to the finger, which is what makes the
+  loop look again (`wake_drag_loop`; a finger lifted in place moves no pointer, so a mouse message
+  is posted instead); `begin_modal_drag` puts it there first, and has the thread see the left mouse
+  button as held until the finger lifts (`hold_button`), or File Explorer takes the drop for one of
+  the right button and asks what to do.
 - Shared textures (`src/directx_renderer.rs` `draw_surfaces`, `SharedTextures`, `SharedRing`,
   `SharedFrame`, `open_shared_ring`, `SHARED_TEXTURE_WAIT_MS`, the `surface_sprites` pipeline and
   `render`'s `begin_frame`/`end_frame`; `src/directx_devices.rs` `ADAPTER_LUID`, `adapter_luid`;
@@ -1230,6 +1238,10 @@ With them, tests read what a screen reader is given through `Window::debug_a11y_
   over or dropping on the window sets the last input to the mouse. Such a drag sends no mouse
   moves of the window's own, so after a key press the keyboard stayed the last input, under which
   no hitbox counts as hovered, and a drop right after typing landed nowhere.
+- `src/window.rs` `Window::dispatch_event`: releasing a mouse button sets the last input to the
+  mouse, as pressing it does. A key that went down in between (a remapping tool that keeps sending
+  one) made the keyboard the last input, under which no hitbox counts as hovered, and the click
+  was lost. Worth offering upstream.
 - `src/window.rs` `Window::dispatch_event` (`MouseExited`): the pointer's last position is put
   outside the window when it leaves with no button held. Upstream kept it, so what it had jumped
   off from (a button near the window's edge) stayed hovered, with its tooltip, until something
@@ -1249,6 +1261,19 @@ With them, tests read what a screen reader is given through `Window::debug_a11y_
   turned the input method off, committing what it was composing as plain letters, then on again
   with the next frame (D#2075). Focus anywhere else drops the handler as before. Test:
   `src/input.rs` `a_focused_field_not_painted_keeps_its_input_handler`. Worth offering upstream.
+
+- `src/gestures.rs` `TouchGestureRecognizer::offer_moving_touch` (`src/window.rs`
+  `dispatch_touch_event`): a touch is offered as a `TouchDragEvent` a second time, when it first
+  moves past the slop and before it becomes a pan. Upstream offers it only when the finger goes
+  down, before it is known which way it moves; a list takes the way it doesn't scroll (#2409).
+- `src/window.rs` `Window::is_touch_scroll`: whether the scroll being dispatched is a finger's on a
+  touch screen. Its events look like a precision touchpad's, whose sideways swipe goes back or
+  forward in Arke (#2409).
+
+- `src/window.rs` `Window::set_min_size` and `src/platform.rs` `PlatformWindow::set_min_size`
+  (nothing by default; gpui-pre-windows keeps the size in a `Cell` and answers
+  `WM_GETMINMAXINFO` with it): the smallest size follows the interface's scale, which is read
+  after the first window opened and can change later (#480). Worth offering upstream.
 
 The `examples`, `tests` and `benches` folders and their
 `Cargo.toml` entries are left out. Offered upstream; drop this copy once a gpui-pre has it.

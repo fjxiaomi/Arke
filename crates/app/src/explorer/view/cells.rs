@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! The parts of a row: the name as shown and its rename box, icons and thumbnails, the size,
 //! date and location cells, and the row's wash.
 
@@ -14,17 +18,17 @@ use arke_core::filetype::{FileKind, file_kind};
 use arke_core::format::format_size_column;
 use arke_core::path::NameError;
 use gpui::{
-    AnyElement, App, Entity, MouseButton, ObjectFit, Pixels, RenderImage, SharedString, Window,
-    anchored, deferred, div, img, prelude::*, px, svg,
+    AnyElement, App, Div, Entity, MouseButton, ObjectFit, Pixels, RenderImage, SharedString,
+    Window, anchored, deferred, div, img, prelude::*, px, svg,
 };
 
 use super::super::told_highlight;
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::media::ItemPicture;
-use crate::shell::KnownFolder;
+use crate::shell::{KnownFolder, SystemIcon};
 use crate::text_input::TextInput;
-use crate::theme;
+use crate::{system_look, theme};
 
 /// Widest the rename problem message gets before wrapping.
 fn rename_balloon_w() -> gpui::Pixels {
@@ -169,6 +173,7 @@ pub(super) enum RenamePlace {
 /// see `Explorer::rename_wrap`).
 ///
 /// `on_press`: a press on the name itself (not the space after it), for click-to-rename (#89).
+/// `after`: what stands right after the name, which gives way to it: the item's tags (#312).
 pub(super) fn name_cell(
     entry: &Entry,
     rename: Option<(Entity<TextInput>, Option<NameError>)>,
@@ -176,6 +181,7 @@ pub(super) fn name_cell(
     place: RenamePlace,
     on_press: Option<NamePress>,
     box_h: Pixels,
+    after: Option<Div>,
 ) -> AnyElement {
     match rename {
         Some((input, problem)) => {
@@ -256,6 +262,7 @@ pub(super) fn name_cell(
                         d.on_mouse_down(MouseButton::Left, press)
                     }),
             )
+            .children(after.map(|after| after.pl(theme::s_6())))
             .into_any_element(),
     }
 }
@@ -470,7 +477,7 @@ pub(crate) fn known_folder_icon(kind: KnownFolder, size: Pixels) -> Option<gpui:
     };
     let base = div().relative().size(size).flex_none();
     let (back, front) = theme::folder_colors();
-    let folder = if size <= small_icon() {
+    let folder = if is_small(size) {
         base.child(layer(Icon::FolderBack, back))
             .child(layer(Icon::FolderFront, front))
     } else {
@@ -605,8 +612,8 @@ pub(super) fn is_system_icon_image(width: i32, height: i32, icon_size: Pixels, s
 }
 
 /// The icon in a file itself, a program's or a shortcut's, `size` wide: as big as a thumbnail, as
-/// in File Explorer (#2315).
-pub(super) fn file_icon(icon: Arc<RenderImage>, size: Pixels) -> AnyElement {
+/// in File Explorer (#2315). Also a folder's custom icon in the sidebar and on the tabs.
+pub(crate) fn file_icon(icon: Arc<RenderImage>, size: Pixels) -> AnyElement {
     img(icon)
         .debug_selector(|| "file-icon".to_owned())
         .size(size)
@@ -646,6 +653,8 @@ pub(super) fn own_visual(
 /// two small prints on a transparent square (`pictures`, made by the media cache), between the
 /// folder's back and its front flap, so they look tucked into it. They replace the sheet of paper
 /// the plain large folder shows.
+///
+/// With the system's icons folders show none (`MediaKey::shows_pictures`).
 pub(crate) fn folder_with_pictures(pictures: Arc<RenderImage>, size: Pixels) -> AnyElement {
     let layer = |icon: Icon, color: gpui::Rgba| {
         svg()
@@ -677,9 +686,22 @@ pub(crate) fn folder_with_pictures(pictures: Arc<RenderImage>, size: Pixels) -> 
         .into_any_element()
 }
 
-/// A kind's icon: folders are two amber layers, files a picture of their kind
-/// (`crate::file_icons`). Where the file is known, [`entry_icon`] or [`typed_icon`] tell more.
+/// A kind's icon: folders are two amber layers, or the system's folder (`crate::system_look`), and
+/// files a picture of their kind (`crate::file_icons`). Where the file is known, [`entry_icon`] or
+/// [`typed_icon`] tell more.
 pub(crate) fn kind_icon(kind: FileKind, size: Pixels) -> AnyElement {
+    if kind == FileKind::Folder {
+        return system_look::icon(
+            || SystemIcon::Folder,
+            size,
+            move || own_kind_icon(kind, size),
+        );
+    }
+    own_kind_icon(kind, size)
+}
+
+/// Arke's own icon of `kind`.
+fn own_kind_icon(kind: FileKind, size: Pixels) -> AnyElement {
     let layer = |icon: Icon, color: gpui::Rgba| {
         svg()
             .absolute()
@@ -692,7 +714,7 @@ pub(crate) fn kind_icon(kind: FileKind, size: Pixels) -> AnyElement {
     if kind == FileKind::Folder {
         let base = div().relative().size(size).flex_none();
         let (back, front) = theme::folder_colors();
-        if size <= small_icon() {
+        if is_small(size) {
             return base
                 .child(layer(Icon::FolderBack, back))
                 .child(layer(Icon::FolderFront, front))
@@ -717,7 +739,31 @@ pub(crate) fn typed_icon(kind: FileKind, ext: &str, size: Pixels) -> AnyElement 
     if kind == FileKind::Folder {
         return kind_icon(kind, size);
     }
-    crate::file_icons::icon(Look::of(kind, ext), size)
+    let look = Look::of(kind, ext);
+    system_look::icon(
+        || SystemIcon::Type(ext.to_owned()),
+        size,
+        move || crate::file_icons::icon(look, size),
+    )
+}
+
+/// Arke's own icon where [`typed_icon`] would draw the one in use, to choose between the two.
+pub(crate) fn arke_icon(kind: FileKind, ext: &str, size: Pixels) -> AnyElement {
+    if kind == FileKind::Folder {
+        own_kind_icon(kind, size)
+    } else {
+        crate::file_icons::icon(Look::of(kind, ext), size)
+    }
+}
+
+/// The system's own icon, likewise.
+pub(crate) fn system_icon(kind: FileKind, ext: &'static str, size: Pixels) -> AnyElement {
+    let of = if kind == FileKind::Folder {
+        SystemIcon::Folder
+    } else {
+        SystemIcon::Type(ext.to_owned())
+    };
+    system_look::sample(of, size, move || arke_icon(kind, ext, size))
 }
 
 /// [`typed_icon`] for an item of a listing.
@@ -736,6 +782,12 @@ pub(crate) fn path_icon(path: &Path, size: Pixels) -> AnyElement {
 /// Folder icons at or below this size count as small (list, Ctrl+T, menus)
 fn small_icon() -> gpui::Pixels {
     crate::theme::scaled_px(20.)
+}
+
+/// Whether an icon this large has the small drawing: a hair over it too, as one that springs back
+/// to that size (`motion::Swell`) goes a little past it and would change its drawing on the way.
+fn is_small(size: gpui::Pixels) -> bool {
+    size < small_icon() + crate::theme::scaled_px(1.)
 }
 
 /// Size column: files show their own size; folders use the background result (a dim "…" or the last

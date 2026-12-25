@@ -43,6 +43,8 @@ pub(crate) use platform::*;
 pub(crate) use system_notifications::*;
 pub(crate) use system_settings::*;
 pub(crate) use touch::*;
+// Arke: where a finger is, for a drag out to other programs (see `begin_modal_drag`).
+pub use touch::touch_contact;
 pub(crate) use util::*;
 pub(crate) use vsync::*;
 pub(crate) use window::*;

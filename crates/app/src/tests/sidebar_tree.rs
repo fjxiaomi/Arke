@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! GPUI tests for the folder tree in the sidebar (`workspace/sidebar.rs`): double-clicking a row
 //! expands it, as in File Explorer's navigation pane; the tree follows the current folder (#241);
 //! This PC collapses to its heading.

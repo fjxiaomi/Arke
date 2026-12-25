@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! GPUI tests for the column view's columns (`explorer/columns.rs`): sizing them (dragging a
 //! divider, the minimum width, fitting a column to its longest name, saving the widths), drops on
 //! the parent column, the drives at a drive root, and the parent column's live listing.
@@ -212,13 +216,13 @@ fn dragging_the_preview_edge_sizes_the_current_column(cx: &mut TestAppContext) {
     assert_eq!(saved(cx).current, Some(160));
 }
 
-/// Which of the current column's first `rows` rows show a tooltip (their whole name) when the
+/// Which of the current column's first `rows` rows say their whole name in the tip when the
 /// pointer rests on them.
-fn name_tips(cx: &mut VisualTestContext, rows: usize) -> Vec<bool> {
+fn name_tips(view: &Entity<Explorer>, cx: &mut VisualTestContext, rows: usize) -> Vec<bool> {
     let rest = |cx: &mut VisualTestContext, at: Point<Pixels>| {
         cx.simulate_mouse_move(at, None, Modifiers::none());
         cx.executor()
-            .advance_clock(std::time::Duration::from_millis(800));
+            .advance_clock(std::time::Duration::from_secs(1));
         for _ in 0..3 {
             cx.update(|window, _| window.refresh());
             cx.run_until_parked();
@@ -232,16 +236,19 @@ fn name_tips(cx: &mut VisualTestContext, rows: usize) -> Vec<bool> {
             let bounds = cx
                 .debug_bounds(row)
                 .unwrap_or_else(|| panic!("{row} should be drawn"));
-            // Off the rows first, into the column's blank part, so a tooltip shown is this row's.
+            // Off the rows first, into the column's blank part, so the tip shown is this row's.
             rest(cx, point(bounds.center().x, bounds.bottom() + px(200.)));
+            assert!(cx.debug_bounds("hover-tip").is_none());
             rest(cx, bounds.center());
-            cx.debug_bounds("tooltip-card").is_some()
+            assert!(cx.debug_bounds("hover-tip").is_some(), "{row}");
+            // The name, the type, the size.
+            view.update(cx, |v, _| v.hover_info_lines().unwrap().len() == 3)
         })
         .collect()
 }
 
 /// Double-clicking a divider fits its column to the longest name in it, between 160 and 600 px,
-/// and saves it. Names cut off before that get a tooltip with the whole name.
+/// and saves it. Names cut off before that have the whole name in the tip.
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn double_clicking_a_divider_fits_the_column(cx: &mut TestAppContext) {
@@ -250,7 +257,11 @@ fn double_clicking_a_divider_fits_the_column(cx: &mut TestAppContext) {
         cx,
         vec![file("a.txt", 1), file(&format!("{longest}.txt"), 1)],
     );
-    assert_eq!(name_tips(cx, 2), [false, true], "only the cut-off name");
+    assert_eq!(
+        name_tips(&view, cx, 2),
+        [false, true],
+        "only the cut-off name"
+    );
 
     // Parent: the border, the margins beside the row (the list's inset on both sides), the row's
     // padding, the icon and its gap, the name, the folder arrow with its gap, and a little air.
@@ -291,7 +302,11 @@ fn a_fitted_column_shows_its_names_whole(cx: &mut TestAppContext) {
     drag_by(cx, grab, dx);
     release(cx, point(grab.x + dx, grab.y));
     assert_eq!(saved(cx).current, Some(160));
-    assert_eq!(name_tips(cx, 2), [true, false], "the long name sorts first");
+    assert_eq!(
+        name_tips(&view, cx, 2),
+        [true, false],
+        "the long name sorts first"
+    );
     let at = preview_edge(&view, cx);
     double_click(cx, at);
     // The row's chrome: the list's left inset (#448) plus 112 px of right padding, gutter, row
@@ -302,7 +317,7 @@ fn a_fitted_column_shows_its_names_whole(cx: &mut TestAppContext) {
         crate::prefs::view_column_width(ViewColumn::Current),
         Some(want)
     );
-    assert_eq!(name_tips(cx, 2), [false, false]);
+    assert_eq!(name_tips(&view, cx, 2), [false, false]);
 }
 
 /// Short names fit the column at its minimum.

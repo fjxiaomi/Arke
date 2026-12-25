@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Directory entries ([`Entry`]) and the process-wide rules for which ones count as hidden.
 
 use std::path::PathBuf;
@@ -19,6 +23,9 @@ pub struct Entry {
     pub modified: Option<SystemTime>,
     /// Creation time. Comes with the listing; other sources (search results) may not have it.
     pub created: Option<SystemTime>,
+    /// When anything about the item last changed, its name, place and times included; `None`
+    /// where the listing doesn't say (servers, search results). See [`Self::last_changed`].
+    pub changed: Option<SystemTime>,
     /// Windows `FILE_ATTRIBUTE_*` bits; 0 on other platforms.
     pub attributes: u32,
     /// Unix `st_mode`, file type bits included, so a file whose permissions are all off still has
@@ -151,6 +158,7 @@ impl Entry {
             size,
             modified,
             created: None,
+            changed: None,
             attributes,
             mode: 0,
             collation: OnceLock::new(),
@@ -193,6 +201,7 @@ impl Entry {
     pub fn renamed(&self, name: &str) -> Self {
         Self {
             created: self.created,
+            changed: self.changed,
             ..Self::new(name, self.kind, self.size, self.modified, self.attributes)
         }
     }
@@ -202,6 +211,20 @@ impl Entry {
     pub const fn with_created(mut self, created: Option<SystemTime>) -> Self {
         self.created = created;
         self
+    }
+
+    /// The same entry with the time of its last change ([`Self::changed`]).
+    #[must_use]
+    pub const fn with_changed(mut self, changed: Option<SystemTime>) -> Self {
+        self.changed = changed;
+        self
+    }
+
+    /// When the item last changed or came here, as well as the listing tells. A copy keeps the
+    /// modified date of what it was made from, so that date alone says nothing of when a file
+    /// came; where the listing has no time for every change, the creation date does for a copy.
+    pub fn last_changed(&self) -> Option<SystemTime> {
+        self.changed.or_else(|| self.modified.max(self.created))
     }
 
     /// The same entry with a Unix `st_mode` ([`Self::mode`]).
@@ -245,6 +268,7 @@ impl Entry {
         };
         Self::new(name, kind, size, meta.modified().ok(), attributes)
             .with_created(meta.created().ok())
+            .with_changed(changed_of(meta))
             .with_mode(mode_of(meta))
     }
 
@@ -516,6 +540,21 @@ fn mode_of(_meta: &std::fs::Metadata) -> u32 {
     0
 }
 
+/// The inode's change time, which nothing but the kernel sets.
+#[cfg(unix)]
+fn changed_of(meta: &std::fs::Metadata) -> Option<SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    let secs = u64::try_from(meta.ctime()).ok()?;
+    let nanos = u32::try_from(meta.ctime_nsec()).ok()?;
+    SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::new(secs, nanos))
+}
+
+/// `std` doesn't tell it; the listings of [`crate::winfs`] do.
+#[cfg(not(unix))]
+fn changed_of(_meta: &std::fs::Metadata) -> Option<SystemTime> {
+    None
+}
+
 #[cfg(windows)]
 fn attributes_of(meta: &std::fs::Metadata) -> u32 {
     use std::os::windows::fs::MetadataExt;
@@ -589,6 +628,21 @@ mod tests {
             let entry = Entry::new(name, EntryKind::File, 0, None, 0);
             assert!(Arc::ptr_eq(&entry.name, &entry.sort_key), "{name}");
         }
+    }
+
+    /// Where the listing has a time for every change, that is when it last changed. Elsewhere it
+    /// is the later of the dates there are: a copy keeps the modified date, not the creation date.
+    #[test]
+    fn the_last_change_is_told_as_well_as_the_listing_can() {
+        let at = |secs| Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs));
+        let file = |modified| Entry::new("a.txt", EntryKind::File, 1, modified, 0);
+        assert_eq!(file(None).last_changed(), None);
+        assert_eq!(file(at(5)).last_changed(), at(5));
+        let copied = file(at(5)).with_created(at(9));
+        assert_eq!(copied.last_changed(), at(9));
+        assert_eq!(copied.with_changed(at(7)).last_changed(), at(7));
+        let renamed = file(at(5)).with_changed(at(7)).renamed("b.txt");
+        assert_eq!(renamed.last_changed(), at(7));
     }
 
     /// As `ls -l` writes them, special bits in the `x` places; the file type bits don't show.

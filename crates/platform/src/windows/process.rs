@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Arke's own processes: their priority and memory while they wait in the background (the
 //! resident Arke, the context menu host), and how the helper processes Arke starts are started.
 
@@ -570,15 +574,17 @@ fn module_offset(address: usize, full: bool) -> String {
     format!("{name}+0x{:X}", address.wrapping_sub(module.0 as usize))
 }
 
-/// Whether the process `pid` still runs.
+/// Whether the process `pid` still runs: also one this process may not open, such as another
+/// user's or an administrator's.
 pub fn process_running(pid: u32) -> bool {
-    use windows::Win32::Foundation::WAIT_TIMEOUT;
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, WAIT_TIMEOUT};
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
     };
     // SAFETY: only requests wait access; no pointers.
-    let Ok(handle) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else {
-        return false;
+    let handle = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+        Ok(handle) => handle,
+        Err(error) => return error.code() == ERROR_ACCESS_DENIED.to_hresult(),
     };
     // SAFETY: OpenProcess returned a new handle that only this function holds.
     let handle = unsafe { Owned::new(handle) };
@@ -810,6 +816,15 @@ pub fn set_thread_background_priority() -> Result<(), impl std::fmt::Display> {
 mod tests {
     use super::*;
     use windows::Win32::System::Diagnostics::Debug::{CONTEXT, RtlCaptureContext};
+
+    /// A process that may not be opened still runs: here the system's own, which always has id 4.
+    #[test]
+    fn a_process_closed_to_this_one_still_runs() {
+        assert!(process_running(std::process::id()));
+        assert!(process_running(4));
+        // Ids are multiples of 4, and none is that high.
+        assert!(!process_running(u32::MAX - 3));
+    }
 
     /// The stack this test's thread is on, walked from a context captured three calls deep.
     #[inline(never)]

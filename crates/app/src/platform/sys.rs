@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! System queries the rest of Arke makes, one implementation per operating system with the same
 //! signatures (no trait object: tests don't replace these). Grouped as in the port plan. Where
 //! Arke isn't ported, the stand-ins of `unported/sys.rs` take these names (on Linux through
@@ -9,6 +13,18 @@
 pub(crate) use super::port::sys::current_user_sid;
 #[cfg(windows)]
 pub(crate) use arke_indexd::sec::current_user_sid;
+
+/// What tells this computer from the others on its network: its name on Windows, the id made when
+/// the system was installed elsewhere. `None` when there is none.
+pub(crate) fn computer_id() -> Option<String> {
+    let id = if cfg!(windows) {
+        std::env::var("COMPUTERNAME").ok()
+    } else {
+        std::fs::read_to_string("/etc/machine-id").ok()
+    };
+    id.map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty())
+}
 
 // The whole-computer search service (arke-indexd, `arke --indexd`; Windows: the USN journal and
 // MFT, Linux: fanotify): whether it is installed and its version, its journal of the drives'
@@ -127,6 +143,12 @@ pub(crate) use super::windows::process::owns_foreground;
 pub(crate) use super::port::sys::{label_app_window, take_taskbar_identity};
 #[cfg(windows)]
 pub(crate) use super::windows::{label_app_window, take_taskbar_identity};
+// Whether Shift is held as Arke starts: Shift+click on its taskbar button starts another copy,
+// which is to open a new window, as File Explorer's does (#1833)
+#[cfg(not(windows))]
+pub(crate) use super::unported::sys::shift_down;
+#[cfg(windows)]
+pub(crate) use arke_platform::windows::takeover::shift_down;
 
 // Process and system
 // Whether the system is shutting down, and whether the network connection is metered
@@ -135,13 +157,15 @@ pub(crate) use super::windows::{label_app_window, take_taskbar_identity};
 pub(crate) use super::port::sys::windows_version;
 #[cfg(not(windows))]
 pub(crate) use super::port::sys::{
-    background_work_ok, clock, lower_io_priority, open_in_explorer, run_elevated,
+    background_work_ok, clock, elevation_declined, lower_io_priority, open_in_explorer,
+    run_elevated,
 };
 #[cfg(not(windows))]
 pub(crate) use super::port::sys::{connection_metered, shutting_down};
 #[cfg(windows)]
 pub(crate) use super::windows::{
-    background_work_ok, clock, lower_io_priority, open_in_explorer, run_elevated, windows_version,
+    background_work_ok, clock, elevation_declined, lower_io_priority, open_in_explorer,
+    run_elevated, windows_version,
 };
 #[cfg(windows)]
 pub(crate) use super::windows::{connection_metered, shutting_down};
@@ -175,7 +199,7 @@ pub(crate) use super::windows::is_network_path;
 #[cfg(not(windows))]
 pub(crate) use super::port::sys::SystemNetProbe;
 #[cfg(windows)]
-pub(crate) use super::windows::net::WinNetProbe as SystemNetProbe;
+pub(crate) use super::windows::net::{WinNetProbe as SystemNetProbe, is_windows_share};
 
 // File operations: the settings for the fast paths, and drops that stand for virtual files
 #[cfg(not(windows))]
@@ -213,6 +237,10 @@ pub(crate) use super::windows::shell_drop::bring_over_clipboard;
 // shell's `eject` or `unlock-bde` verb on the drive
 #[cfg(windows)]
 pub(crate) use super::windows::eject::run_shell_verb;
+// The menu host's side of a double-click on a disc drive: its default command, unless that opens
+// it (#2316)
+#[cfg(windows)]
+pub(crate) use super::windows::eject::run_drive_default;
 // The virtual files of the drop being handled (`None`: nothing to read), and setting a thread up
 // to read and write them, or the clipboard's
 #[cfg(not(windows))]
@@ -479,9 +507,9 @@ pub(crate) use super::windows::update_jump_list;
 // What the system calls a file type, and the icon it registered for it
 #[cfg(not(windows))]
 pub(crate) use super::port::sys::{
-    has_thumbnail_handler, registered_default_icon, registered_type_name,
+    has_thumbnail_handler, registered_default_icon, registered_type_name, runs_with_dropped_files,
 };
 #[cfg(windows)]
 pub(crate) use super::windows::dragimage::{
-    has_thumbnail_handler, registered_default_icon, registered_type_name,
+    has_thumbnail_handler, registered_default_icon, registered_type_name, runs_with_dropped_files,
 };

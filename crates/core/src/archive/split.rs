@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Split archives, read as one file.
 //!
 //! Two kinds of set exist, and both end up as a single `Read + Seek` the zip and 7z readers

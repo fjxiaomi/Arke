@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! The pane row's buttons from the keyboard (#322): F6 stops at the row (after the path bar,
 //! before the search box), Left and Right move between its buttons, Home and End go to the first
 //! and last, Space and Enter press the one it is on, and Escape goes back to the list.
@@ -374,8 +378,8 @@ impl Explorer {
 /// and Enter pick it, Left and Right move the icon size slider, and Escape closes the flyout and
 /// goes back to its button. Like the row, the flyout is one stop: the focus is on the flyout, its
 /// choices are read as focused in turn (`aria_active_descendant`). Opened with the mouse, it
-/// leaves the focus where it was, as before. The Sort flyout's directions and submenus take
-/// Left and Right as `explorer/sortopts.rs` says.
+/// leaves the focus where it was, as before. The Sort flyout's choices side by side and its
+/// submenu take Left and Right as `explorer/sortopts.rs` says.
 pub(super) struct FlyoutKeys {
     focus: FocusHandle,
     /// The choice the keyboard is on, in [`Explorer::flyout_choices`].
@@ -410,8 +414,10 @@ pub(super) enum Choice {
     GroupBy(Option<arke_core::SortColumn>),
     /// Sort: folders as a group of their own (#995).
     FoldersOwnGroup,
-    /// Sort: the row that opens "Group by" or where folders go.
-    Submenu(super::sortopts::SortSubmenu),
+    /// Sort: the segment that opens the other columns to group by.
+    GroupOther,
+    /// Sort: the folder's view applies to its subfolders too (#2078, #2116).
+    ForSubfolders,
     /// View options: a layout.
     Layout(ViewMode),
     /// View options: the icon size slider.
@@ -475,9 +481,9 @@ pub(super) type Mark = (bool, bool);
 
 impl Explorer {
     /// The open flyout's choices, in order; none while neither is open.
-    pub(super) fn flyout_choices(&self) -> Vec<Choice> {
+    pub(super) fn flyout_choices(&self, cx: &App) -> Vec<Choice> {
         if self.sort_options.is_open() {
-            self.sort_flyout_choices()
+            self.sort_flyout_choices(cx)
         } else if self.view_options.is_open() {
             self.view_choices()
         } else {
@@ -583,18 +589,20 @@ impl Explorer {
             cx.stop_propagation();
             return;
         }
-        let choices = self.flyout_choices();
+        let choices = self.flyout_choices(cx);
         let Some(last) = choices.len().checked_sub(1) else {
             return;
         };
         let at = self.flyout.at.min(last);
         if sort && !m.shift && matches!(key, "left" | "right") {
-            self.sort_flyout_sideways(choices[at], key == "right", cx);
+            self.sort_flyout_sideways(&choices, at, key == "right", cx);
             cx.stop_propagation();
             return;
         }
         let to = match (key, m.shift) {
-            ("up" | "down", false) if sort => self.sort_flyout_step(&choices, at, key == "down"),
+            ("up" | "down", false) if sort => {
+                self.sort_flyout_step(&choices, at, key == "down", cx)
+            }
             ("left" | "right", false) if choices[at] == Choice::IconSize => {
                 let size = if key == "right" {
                     self.icons.size.larger()
@@ -638,14 +646,14 @@ impl Explorer {
         if !matches!(event, ClickEvent::Keyboard(_)) {
             return;
         }
-        let choices = self.flyout_choices();
+        let choices = self.flyout_choices(cx);
         if let Some(&choice) = choices.get(self.flyout.at) {
             self.pick_choice(choice, window, cx);
         }
     }
 
-    /// Picks `choice` in a flyout, as a click or a key on it does. A submenu's row opens it with
-    /// the keyboard in it; a click on that row opens it for the pointer instead
+    /// Picks `choice` in a flyout, as a click or a key on it does. What opens a submenu opens it
+    /// with the keyboard in it; a click there opens it for the pointer instead
     /// (`explorer/sortopts.rs`).
     pub(super) fn pick_choice(
         &mut self,
@@ -662,7 +670,8 @@ impl Explorer {
             // Greyed out: the keyboard can be on it, but nothing happens.
             Choice::FoldersOwnGroup if !self.sort_choice_usable(choice) => {}
             Choice::FoldersOwnGroup => self.toggle_folders_own_group(cx),
-            Choice::Submenu(of) => self.open_sort_submenu(of, true, cx),
+            Choice::GroupOther => self.open_sort_submenu(true, cx),
+            Choice::ForSubfolders => self.toggle_for_subfolders(cx),
             Choice::Layout(ViewMode::Details) => {
                 self.view_details(&super::ViewDetails, window, cx);
             }

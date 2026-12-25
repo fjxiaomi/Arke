@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Column view (like Finder's columns): … | parent | current folder | preview.
 //!
 //! - A column for every level of the path (#247), from the drive down to the parent folder, each
@@ -25,7 +29,7 @@
 //! The levels and the current column can be sized like Finder's: drag the divider on a column's
 //! right edge (the current column's is the preview's edge), double-click it to fit the column to
 //! its longest name. The levels share one width. The widths are app-wide, the same in every folder.
-//! Names cut off by a narrow column show in full in a tooltip.
+//! Names cut off by a narrow column show in full in the tip on the item (`hover_info.rs`).
 
 use std::cell::Cell;
 use std::ops::Range;
@@ -45,6 +49,7 @@ use rust_i18n::t;
 
 use super::drop_policy::Role;
 use super::enter::{into_zip, is_zip};
+use super::hover_info::Spot;
 use super::view::decor::Marks;
 use super::{
     AppEvent, DragPreview, DraggedFiles, DropPlace, Explorer, Look, TakesDrops as _, ViewMode,
@@ -65,7 +70,7 @@ type Told = Rc<Cell<bool>>;
 
 /// Default width of the columns left of the current one
 pub(super) fn parent_w() -> gpui::Pixels {
-    crate::theme::scaled_px(240.)
+    crate::theme::width_for_text(240.)
 }
 /// Fitting measures at most this many names, the longest by character count: enough to find the
 /// widest one without shaping every name of a huge folder.
@@ -657,6 +662,28 @@ impl Explorer {
         self.side_images(&keys, cx)
     }
 
+    /// What the items `range` of a level showing `dir` are marked with.
+    fn level_marks(
+        &mut self,
+        entries: &Arc<Vec<Entry>>,
+        dir: &Path,
+        range: &Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Marks {
+        Marks {
+            shares: super::view::cells::lists_shares(Some(dir)),
+            images: self.level_images(entries, dir, range.clone(), cx),
+            targets: self.link_targets(Some(dir), entries, range.clone(), cx),
+            known: self.known_folders(Some(dir), entries, range.clone(), cx),
+            // Items cut from the level stay faded here after going into a folder beside them, as
+            // in the list.
+            cut: self.level_cut_flags(entries, dir, range.clone(), cx),
+            tags: self.tag_marks(dir, entries[range.clone()].iter(), cx),
+            // The icons are too small for an app's badge, and the cloud states aren't read here.
+            ..Marks::default()
+        }
+    }
+
     /// Rows `range` of `level`'s column.
     fn render_level_rows(
         &mut self,
@@ -680,18 +707,7 @@ impl Explorer {
         let range = range.start.min(len)..range.end.min(len);
         let dir = listing.model.path.clone();
         let marked = column.marked.clone();
-        let marks = Marks {
-            shares: super::view::cells::lists_shares(Some(&dir)),
-            images: self.level_images(&entries, &dir, range.clone(), cx),
-            targets: self.link_targets(Some(&dir), &entries, range.clone(), cx),
-            known: self.known_folders(Some(&dir), &entries, range.clone(), cx),
-            // Items cut from the level stay faded here after going into a folder beside them, as
-            // in the list.
-            cut: self.level_cut_flags(&entries, &dir, range.clone(), cx),
-            // The icons are too small for an app's badge, and the cloud states aren't read here.
-            ..Marks::default()
-        };
-        let width = self.parent_column_drawn();
+        let marks = self.level_marks(&entries, &dir, &range, cx);
         let me = cx.entity();
         let start = range.start;
         range
@@ -710,11 +726,9 @@ impl Explorer {
                     }
                     _ => entry,
                 };
-                let decor = self
-                    .decoration(ix - start, entry, &marks)
-                    .tipped(entry, |shown| {
-                        name_width(window, shown) > width - parent_row_chrome(is_dir)
-                    });
+                let spot = Spot::Level(level, ix);
+                let decor = self.decoration(ix - start, entry, &marks);
+                let decor = self.hover_info.watch(spot, decor);
                 let name: Arc<str> = Arc::clone(&entry.name);
                 let parent = dir.clone();
                 // Into a folder, or a zip (#1490).
@@ -730,7 +744,9 @@ impl Explorer {
                 // The folder shown on the right is marked.
                 let told = Told::default();
                 self.level_row(level, ("row", ix), current, &told)
-                    .a11y_item(ix, current, false, || self.shown_name_of(entry).to_string())
+                    .a11y_item(ix, current, false, || {
+                        crate::a11y::item_label(&self.shown_name_of(entry), &decor.spoken_tags())
+                    })
                     // Its item drags like a list row's (#525).
                     .on_drag(
                         DraggedFiles::from_level(me.downgrade(), level, ix),
@@ -739,9 +755,16 @@ impl Explorer {
                             cx.new(|_| preview)
                         },
                     )
-                    .when_some(decor.tip(), |d, tip| {
-                        d.tooltip(crate::workspace::tooltip(tip))
-                    })
+                    .on_mouse_move(cx.listener(
+                        move |this, event: &gpui::MouseMoveEvent, window, cx| {
+                            this.hover_info_moved(spot, event, window, cx);
+                        },
+                    ))
+                    .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                        if !*over {
+                            this.hover_info_left(spot, cx);
+                        }
+                    }))
                     .map(|row| decor.dress(row))
                     .child(decor.visual(
                         entry,
@@ -749,7 +772,16 @@ impl Explorer {
                         theme::icon(),
                         self.measured.ui_scale,
                     ))
-                    .child(div().flex_1().min_w_0().truncate().child(decor.name_text()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(theme::s_6())
+                            .child(div().min_w_0().truncate().child(decor.name_text()))
+                            .children(Self::row_tags(&decor, false, cx)),
+                    )
                     .when(is_dir, |d| d.child(chevron()))
                     .when_some(shortcut, |d, place| {
                         d.drop_target(place.look(Look::Told(Rc::clone(&told))))
@@ -787,11 +819,7 @@ impl Explorer {
                 .enumerate()
                 .filter(|(ix, _)| range.contains(ix))
                 .map(|(_, place)| {
-                    let icon = if matches!(place.kind, PlaceKind::Drive { remote: true, .. }) {
-                        Icon::NetDrive
-                    } else {
-                        Icon::Drive
-                    };
+                    let icon = crate::workspace::place_icon(place.kind);
                     let current = here.is_some_and(|h| super::same_folder(&place.path, h));
                     let label = crate::place_names::place_label(&self.display.place_names, place);
                     (place.path.clone(), label.into(), icon, current)
@@ -815,7 +843,8 @@ impl Explorer {
                     .a11y_item(ix, current, false, || label.to_string())
                     .when(cut, |d| d.tooltip(crate::workspace::tooltip(tip)))
                     .text_color(theme::text())
-                    .child(crate::assets::tinted(
+                    .child(crate::assets::place_visual(
+                        &root,
                         icon,
                         theme::icon(),
                         theme::text_muted(),
@@ -1157,36 +1186,6 @@ impl Explorer {
         w
     }
 
-    /// Which of the current column's rows in `range` cut their name off (they get a tooltip with
-    /// the whole name). Empty outside the column view.
-    pub(super) fn column_name_tips(&self, range: Range<usize>, window: &Window) -> Vec<bool> {
-        if !self.columns_active() {
-            return Vec::new();
-        }
-        let Some(entries) = self.view() else {
-            return Vec::new();
-        };
-        let width = self.view_column_shown_width(ViewColumn::Current) - self.column_view.beside;
-        let in_cloud = self.current_path().is_some_and(|p| self.in_cloud(p));
-        range
-            .filter_map(|ix| entries.get(ix))
-            .map(|entry| {
-                let mut room = width - self.current_row_chrome(Self::column_row_tail_shown(entry));
-                // The sync or compare badge after the name, roughly.
-                if in_cloud {
-                    room -= theme::s_12() + theme::icon();
-                }
-                if self.compare_mark(&entry.name).is_some() {
-                    room -= theme::s_12() + crate::theme::scaled_px(64.);
-                }
-                name_width(
-                    window,
-                    &super::view::cells::shown_name(entry, self.display.show_extensions),
-                ) > room
-            })
-            .collect()
-    }
-
     /// Whether a middle column row ends with a folder arrow.
     fn column_row_tail_shown(entry: &Entry) -> bool {
         entry.is_dir_like() && arke_core::filetype::file_kind(entry) == FileKind::Folder
@@ -1414,6 +1413,13 @@ impl Explorer {
         let listing = self.column_view.levels.get(level)?.listing.as_ref()?;
         let entry = listing.model.entries.get(ix)?;
         Some((listing.model.path.join(&*entry.name), entry.is_dir_like()))
+    }
+
+    /// The same item whole, for the tip on it (`hover_info.rs`).
+    pub(super) fn level_entry(&self, level: usize, ix: usize) -> Option<(Entry, PathBuf)> {
+        let listing = self.column_view.levels.get(level)?.listing.as_ref()?;
+        let entry = listing.model.entries.get(ix)?;
+        Some((entry.clone(), listing.model.path.join(&*entry.name)))
     }
 
     /// The kind of row `ix` in `level`'s column, for the drag card's icon.

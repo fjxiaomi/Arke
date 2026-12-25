@@ -118,6 +118,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-v", Paste, ctx),
         KeyBinding::new("ctrl-c", Copy, ctx),
         KeyBinding::new("ctrl-x", Cut, ctx),
+        // The older keys of a Windows edit box (#1425).
+        KeyBinding::new("shift-insert", Paste, ctx),
+        KeyBinding::new("ctrl-insert", Copy, ctx),
+        // Also with nothing selected: past the box it is the list's key, which deletes files for
+        // good (#2742).
+        KeyBinding::new("shift-delete", Cut, ctx),
         KeyBinding::new("ctrl-z", Undo, ctx),
         KeyBinding::new("home", Home, ctx),
         KeyBinding::new("end", End, ctx),
@@ -2598,7 +2604,7 @@ impl TextInput {
             .id("text-input-menu")
             .role(gpui::Role::Menu)
             .occlude()
-            .min_w(crate::theme::scaled_px(220.))
+            .min_w(crate::theme::width_for_text(220.))
             .py(theme::s_4())
             .rounded(theme::r_12())
             .bg(theme::overlay())

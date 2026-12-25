@@ -45,7 +45,7 @@ impl std::ops::Deref for WindowsWindow {
 pub struct WindowsWindowState {
     pub origin: Cell<Point<Pixels>>,
     pub logical_size: Cell<Size<Pixels>>,
-    pub min_size: Option<Size<Pixels>>,
+    pub min_size: Cell<Option<Size<Pixels>>>,
     pub fullscreen_restore_bounds: Cell<Bounds<Pixels>>,
     pub border_offset: WindowBorderOffset,
     pub appearance: Cell<WindowAppearance>,
@@ -226,7 +226,7 @@ impl WindowsWindowState {
             active: Cell::new(false),
             scale_factor: Cell::new(scale_factor),
             restore_from_minimized: Cell::new(restore_from_minimized),
-            min_size,
+            min_size: Cell::new(min_size),
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
             frames: Arc::new(WindowFrames::new(vsync_wake)),
@@ -1211,6 +1211,10 @@ impl PlatformWindow for WindowsWindow {
         unsafe { SetWindowTextW(self.0.hwnd, &HSTRING::from(title)) }
             .inspect_err(|e| log::error!("Set title failed: {e}"))
             .ok();
+    }
+
+    fn set_min_size(&self, min: Size<Pixels>) {
+        self.state.min_size.set(Some(min));
     }
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
@@ -2360,6 +2364,12 @@ thread_local! {
 /// test answers without asking; nothing during a drag is a title bar or a caption button.
 pub fn begin_modal_drag() -> ModalDragGuard {
     IN_MODAL_DRAG.with(|d| d.set(true));
+    // A finger drags with the mouse pointer under it and its left button held: Windows' loop
+    // follows those and reads no finger (#1621).
+    if let Some(at) = crate::touch_contact() {
+        crate::nudge_cursor_to(at);
+        crate::hold_button(true);
+    }
     // The loop waits for the mouse, which may be over another program the whole time: the UI
     // thread is answering, not stuck in the message that started the drag (see `ui_activity.rs`).
     crate::ui_activity::idle();
@@ -2373,6 +2383,7 @@ pub struct ModalDragGuard(());
 impl Drop for ModalDragGuard {
     fn drop(&mut self) {
         IN_MODAL_DRAG.with(|d| d.set(false));
+        crate::hold_button(false);
     }
 }
 
@@ -2400,10 +2411,15 @@ impl Drop for DispatchingInput {
     }
 }
 
+/// Whether Windows' modal drag loop of a drag out runs on this thread.
+pub(crate) fn in_modal_drag_loop() -> bool {
+    IN_MODAL_DRAG.with(Cell::get)
+}
+
 /// Whether asking the app for a hit test now could only fail: in Windows' modal drag loop, or
 /// inside an input callback.
 pub(crate) fn in_modal_drag() -> bool {
-    IN_MODAL_DRAG.with(Cell::get) || DISPATCHING_INPUT.with(Cell::get) > 0
+    in_modal_drag_loop() || DISPATCHING_INPUT.with(Cell::get) > 0
 }
 
 pub(crate) fn window_from_hwnd(hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {

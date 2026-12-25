@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Quick Look: the card over the dimmed window, its title and bottom bars, and its stage, where
 //! images zoom and pan, PDF pages and slides turn, and text reads like an editor.
 
@@ -621,6 +625,7 @@ impl PreviewPane {
         let audio = self.audio_shown(preview);
         let hint = |keys: &[&'static str], label: String| {
             div()
+                .h(theme::h_ctx())
                 .flex()
                 .flex_none()
                 .items_center()
@@ -639,33 +644,33 @@ impl PreviewPane {
             .pr(theme::s_8())
             .text_size(theme::fs_12())
             .text_color(theme::text_subtle_raised())
-            .when(width >= look_hints_min_w(), |d| {
-                // Left and Right go to the previous and next item too, unless they turn pages or
-                // seek (below), which they do first.
-                d.child(hint(
-                    if pages || video {
-                        &["↑", "↓"][..]
-                    } else {
-                        &["←", "→", "↑", "↓"][..]
-                    },
-                    t!("preview.ql_key_move").into_owned(),
-                ))
-                .when(pages, |d| {
-                    d.child(hint(&["←", "→"], t!("preview.ql_key_pages").into_owned()))
-                })
-                // A video plays and pauses with K (Space still closes Quick Look) and seeks
-                // with the arrows; only a picture has a fullscreen.
-                .when(video, |d| {
-                    d.child(hint(&["K"], t!("preview.ql_key_play").into_owned()))
-                        .child(hint(&["←", "→"], t!("preview.ql_key_seek").into_owned()))
-                        .when(!audio, |d| {
-                            d.child(hint(&["F"], t!("preview.ql_key_fullscreen").into_owned()))
-                        })
-                })
-                    .child(hint(&["Enter"], t!("menu.open").into_owned()))
-                    .child(hint(&["Esc"], t!("toast.close").into_owned()))
-            })
-            .child(div().flex_1())
+            // One line of hints: those that don't fit, in a language of longer words, wrap below
+            // it and out of sight, so the position beside them always shows.
+            .child(
+                div()
+                    .debug_selector(|| "ql-hints".into())
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap_x(theme::s_16())
+                    .overflow_hidden()
+                    .when(width >= look_hints_min_w(), |d| {
+                        // Pages are turned in a list that goes down, not where items are side by
+                        // side.
+                        let arrows = if video {
+                            Arrows::Seek
+                        } else if pages && !self.props.side_by_side {
+                            Arrows::Turn
+                        } else {
+                            Arrows::Step
+                        };
+                        // Only a picture has a fullscreen.
+                        let hints = look_hints(arrows, pages, video && !audio);
+                        d.children(hints.into_iter().map(|(keys, label)| hint(keys, label)))
+                    }),
+            )
             .child(
                 div()
                     .flex()
@@ -1430,6 +1435,54 @@ pub(super) fn look_empty(
         }))
         .child(div().mt(theme::s_12()).child(open))
         .into_any_element()
+}
+
+/// What Left and Right do in Quick Look.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arrows {
+    /// Go to the previous and next item, as Up and Down.
+    Step,
+    /// Turn pages.
+    Turn,
+    /// Seek in a video or a song.
+    Seek,
+}
+
+/// The key hints of the bottom bar: keys, and what they do. `pages`: there are some to turn;
+/// `fullscreen`: a picture that can fill the screen.
+fn look_hints(
+    arrows: Arrows,
+    pages: bool,
+    fullscreen: bool,
+) -> Vec<(&'static [&'static str], String)> {
+    let step: &[&str] = if arrows == Arrows::Step {
+        &["←", "→", "↑", "↓"]
+    } else {
+        &["↑", "↓"]
+    };
+    let mut hints = vec![(step, t!("preview.ql_key_move"))];
+    if pages {
+        let keys: &[&str] = if arrows == Arrows::Turn {
+            &["←", "→", "PgUp", "PgDn"]
+        } else {
+            &["PgUp", "PgDn"]
+        };
+        hints.push((keys, t!("preview.ql_key_pages")));
+    }
+    // A video plays and pauses with K (Space still closes Quick Look).
+    if arrows == Arrows::Seek {
+        hints.push((&["K"], t!("preview.ql_key_play")));
+        hints.push((&["←", "→"], t!("preview.ql_key_seek")));
+    }
+    if fullscreen {
+        hints.push((&["F"], t!("preview.ql_key_fullscreen")));
+    }
+    hints.push((&["Enter"], t!("menu.open")));
+    hints.push((&["Esc"], t!("toast.close")));
+    hints
+        .into_iter()
+        .map(|(keys, label)| (keys, label.into_owned()))
+        .collect()
 }
 
 /// Smallest card width that still shows the key hints next to the position.

@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! What an FTP server lists, read into [`Item`]s: MLSD's facts, and the two layouts of LIST that
 //! servers use (Unix's `ls -l` and the DOS-style one). A line that makes no sense is skipped, never
 //! an error: a folder with one odd line still lists.

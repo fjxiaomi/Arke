@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Changing a zip (`change_zip`, #515, #1490): what is asked for and nothing else, with every other
 //! entry the same bytes as before, and the original as it was whenever something goes wrong.
 //!

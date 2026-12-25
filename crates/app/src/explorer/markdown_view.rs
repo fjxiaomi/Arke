@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Markdown preview layout: lays out the block tree from `arke_core::markdown` (parsed off the UI
 //! thread) the way GitHub shows a README: styled inline text, headings with rules, nested and task
 //! lists, quotes, tables and highlighted code. Links open with Ctrl+click. The text of each block
@@ -100,7 +104,7 @@ impl Layout<'_> {
     fn block(&self, block: &Block, tone: Tone) -> AnyElement {
         match block {
             Block::Heading { level, text } => self.heading(*level, text),
-            Block::Paragraph(text) => self.text(text, FontWeight::NORMAL, tone),
+            Block::Paragraph(text) => self.text(text, theme::fw_text(), tone),
             Block::Quote(blocks) => div()
                 .pl(theme::s_12())
                 .border_l_2()
@@ -266,7 +270,7 @@ impl Layout<'_> {
                             if header {
                                 theme::FW_STRONG
                             } else {
-                                FontWeight::NORMAL
+                                theme::fw_text()
                             },
                             Tone::Normal,
                         ))

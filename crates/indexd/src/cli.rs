@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Command line for the background service: `arke-indexd.exe <command>`, or
 //! `arke.exe --indexd <command>` in the single-exe build. Reads the NTFS USN journal and hands
 //! changes to Arke as paths. Installing it is opt-in.

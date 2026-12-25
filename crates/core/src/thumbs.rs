@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Image thumbnails, decoded with the `image` crate on a background thread. Windows
 //! thumbnail providers are not used since they are third-party shell extensions.
 //! Local disks only; the caller decides.
@@ -80,6 +84,48 @@ impl Thumbnail {
         self.width > 0
             && self.height > 0
             && self.rgba.len() as u64 == u64::from(self.width) * u64::from(self.height) * 4
+    }
+
+    /// The box (x, y, width, height) around the visible pixels, if any.
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "inside a picture whose sides are u32"
+    )]
+    pub fn content_box(&self) -> Option<(u32, u32, u32, u32)> {
+        if !self.is_whole() {
+            return None;
+        }
+        let width = self.width as usize;
+        let mut bounds: Option<(usize, usize, usize, usize)> = None;
+        for (i, p) in self.rgba.as_chunks::<4>().0.iter().enumerate() {
+            if p[3] == 0 {
+                continue;
+            }
+            let (x, y) = (i % width, i / width);
+            bounds = Some(match bounds {
+                None => (x, y, x, y),
+                Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+            });
+        }
+        let (x0, y0, x1, y1) = bounds?;
+        Some((
+            x0 as u32,
+            y0 as u32,
+            (x1 - x0 + 1) as u32,
+            (y1 - y0 + 1) as u32,
+        ))
+    }
+
+    /// Whether an icon's picture covers most of its bitmap. One that exists only at small sizes
+    /// comes placed in a corner or the middle of a bigger bitmap, and is not to be drawn as if it
+    /// were that big.
+    #[must_use]
+    pub fn fills_canvas(&self) -> bool {
+        const PERCENT: u64 = 60;
+        self.content_box().is_some_and(|(_, _, w, h)| {
+            u64::from(w.max(h)) * 100 >= u64::from(self.width.max(self.height)) * PERCENT
+        })
     }
 
     /// Draws `overlay` (RGBA, straight alpha) over the bottom-left square of this picture, `side`

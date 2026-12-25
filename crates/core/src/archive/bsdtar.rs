@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Fallback when archiveint.dll is missing (Windows 10, Server 2019/2022): `System32\tar.exe`.
 //!
 //! tar.exe is used only as a decoder: `tar.exe --format pax -cf - @-` reads the archive from stdin
@@ -898,7 +902,12 @@ fn place_staged(
         };
         match fs::symlink_metadata(&target) {
             Ok(there) if written(&there) => summary.files += 1,
-            Ok(_) => summary.skipped_existing += 1,
+            Ok(_) => {
+                summary.skipped_existing += 1;
+                if let Some(taken) = opts.taken {
+                    taken(&target);
+                }
+            }
             Err(_) => {
                 // Before it moves, so it is never in the destination without its mark.
                 into.mark().put_keeping_date(&from);
@@ -1054,6 +1063,7 @@ mod tests {
             local_time: &|_| None,
             password: None,
             workers: 1,
+            taken: None,
         }
     }
 

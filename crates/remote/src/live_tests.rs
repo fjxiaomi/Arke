@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! End to end over real SSH and FTP: the test servers in [`crate::testing`] and
 //! [`crate::testing_ftp`] serve a temp folder and `Remotes` browses and changes it through the
 //! public API.
@@ -46,9 +50,8 @@ fn remotes(cache: &Path) -> Arc<Remotes> {
     })
 }
 
-/// #1030: an RSA key file signs in to a real OpenSSH server, which the test server can't check
-/// (russh without RSA). `ARKE_TEST_SFTP` is the server (`sftp://user@host/`), `ARKE_TEST_KEY` a key
-/// file it takes.
+/// #1030: an RSA key file signs in to a real OpenSSH server, not only to the test server.
+/// `ARKE_TEST_SFTP` is the server (`sftp://user@host/`), `ARKE_TEST_KEY` a key file it takes.
 #[test]
 #[ignore = "needs an OpenSSH server and a key it takes; run by hand"]
 fn an_rsa_key_signs_in_to_openssh() {
@@ -63,6 +66,53 @@ fn an_rsa_key_signs_in_to_openssh() {
     }
     hub.sign_in(&url, None, false).unwrap();
     assert!(!hub.list(&url).unwrap().is_empty());
+}
+
+/// #2465: a server with an RSA host key alone is asked about and signed in to like any other.
+#[test]
+fn a_server_with_only_an_rsa_host_key_is_signed_in_to() {
+    let (root, _root) = temp_dir("rsa-root");
+    let (cache, _cache) = temp_dir("rsa-cache");
+    std::fs::write(root.join("a.txt"), b"x").unwrap();
+    let port = crate::testing::serve_sftp_rsa(root, false);
+    let hub = remotes(&cache);
+    let url = RemoteUrl::from_path(Path::new(&format!("sftp://{USER}@127.0.0.1:{port}/"))).unwrap();
+    match hub.list(&url) {
+        Err(RemoteError::HostKeyUnknown(key)) => {
+            assert_eq!(key.algorithm, "ssh-rsa");
+            hub.trust(&key).unwrap();
+        }
+        other => panic!("expected an unknown host key, got {other:?}"),
+    }
+    hub.sign_in(&url, Some(PASSWORD.into()), false).unwrap();
+    assert_eq!(hub.list(&url).unwrap().len(), 1);
+}
+
+/// ... and one that signs with it in SHA-1 only is connected to once the user allowed that for the
+/// location, and not again after they took it back.
+#[test]
+fn a_sha1_signature_is_taken_only_where_the_user_allowed_it() {
+    let (root, _root) = temp_dir("sha1-root");
+    let (cache, _cache) = temp_dir("sha1-cache");
+    let port = crate::testing::serve_sftp_rsa(root, true);
+    let hub = remotes(&cache);
+    let url = RemoteUrl::from_path(Path::new(&format!("sftp://{USER}@127.0.0.1:{port}/"))).unwrap();
+    let refused = hub.list(&url).unwrap_err();
+    assert!(matches!(refused, RemoteError::OldHostKey), "{refused:?}");
+    assert_eq!(
+        refused.fail_kind(),
+        arke_core::net::FailKind::NeedsLogin,
+        "the dialog is where it is allowed"
+    );
+    hub.set_insecure_allowed(&url, true);
+    match hub.list(&url) {
+        Err(RemoteError::HostKeyUnknown(key)) => hub.trust(&key).unwrap(),
+        other => panic!("expected an unknown host key, got {other:?}"),
+    }
+    hub.sign_in(&url, Some(PASSWORD.into()), false).unwrap();
+    hub.set_insecure_allowed(&url, false);
+    hub.disconnect(&url);
+    assert!(matches!(hub.list(&url), Err(RemoteError::OldHostKey)));
 }
 
 /// #1628: with the password left empty the SSH agent's keys are tried, and when the server takes

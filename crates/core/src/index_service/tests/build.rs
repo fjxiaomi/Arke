@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Tests of rebuilds: first builds, incremental rewalks, what is skipped, and why each started.
 
 use std::time::SystemTime;

@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! The sizes and CRC-32s a RAR states for its files, read from its headers.
 //!
 //! Nothing is decompressed here. What Windows' decoders make of a RAR is held against these:

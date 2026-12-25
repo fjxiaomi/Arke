@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Settings › Search › Drives: the box that finds a folder to leave out of the whole-PC search.
 //!
 //! The index knows every folder by name, so part of the name is enough: no file dialog, no path

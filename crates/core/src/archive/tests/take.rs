@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Taking single items out of an archive (`extract_items`, `read_item`): only what was asked for,
 //! in one pass, under the rules of extracting everything.
 

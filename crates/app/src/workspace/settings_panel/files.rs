@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! The rows about files and folders: what the list shows and how clicking and moving around
 //! behave (Browsing), copying, moving and deleting (File operations), and the external copy and
 //! preview programs (Integration). The page's own state here is those programs' command lines.
@@ -83,6 +87,22 @@ on_off_line!(
     network_thumbnails
 );
 on_off_row!(
+    status_marks,
+    Icon::VersionModified,
+    t!("settings.status_marks"),
+    Some(t!("settings.status_marks_desc")),
+    "status-marks",
+    status_marks
+);
+on_off_row!(
+    tags,
+    Icon::Tag,
+    t!("tag.list"),
+    Some(t!("tag.setting_desc")),
+    "tags",
+    tags_on
+);
+on_off_row!(
     folder_sizes,
     Icon::Drive,
     t!("settings.folder_sizes"),
@@ -149,6 +169,15 @@ pub(super) fn point_to_select(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> A
         }),
     )
 }
+
+on_off_row!(
+    archives_as_folders,
+    Icon::Zip,
+    t!("settings.archives_as_folders"),
+    Some(t!("settings.archives_as_folders_desc")),
+    "archives-as-folders",
+    archives_as_folders
+);
 
 // What the list shows of the selection: the check boxes, and under them the item count with the
 // selection's summary in the status row under the list (#528).

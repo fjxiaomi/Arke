@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! GPUI tests: renaming: the inline box, its checks and click to rename.
 
 use super::*;
@@ -67,6 +71,39 @@ fn inline_rename_validates_names(cx: &mut TestAppContext) {
             new_name: "summary.docx".into(),
         }]
     );
+}
+
+/// #2742: Shift+Delete in the rename box cuts what is selected; with nothing selected it does
+/// nothing. Neither asks to delete the file.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn shift_delete_in_the_rename_box_cuts(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    let dir_path = Path::new(r"C:\r");
+    fs.insert_dir(dir_path, vec![file("report.docx", 1)]);
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\r");
+    wait_until(cx, &view, "load", loaded(r"C:\r"));
+    let typed = |cx: &mut VisualTestContext| {
+        view.update(cx, |v, cx| {
+            assert_eq!(v.confirm_title(), None, "asks nothing");
+            let rename = v.renaming.as_ref().expect("still renaming");
+            rename.input.read(cx).committed_text()
+        })
+    };
+
+    cx.simulate_keystrokes("home f2 shift-delete");
+    assert_eq!(typed(cx), ".docx", "the stem was selected");
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()))
+            .as_deref(),
+        Some("report")
+    );
+    cx.simulate_keystrokes("shift-delete");
+    assert_eq!(typed(cx), ".docx");
+    cx.simulate_keystrokes("shift-insert");
+    assert_eq!(typed(cx), "report.docx");
+    assert!(shell.ops().is_empty());
 }
 
 /// Tab in the rename box commits and renames the next item, Shift+Tab the previous one, in the
@@ -524,9 +561,10 @@ fn click_to_rename_in_icons_and_column_views(cx: &mut TestAppContext) {
     }
 }
 
-/// #89: search results can't be renamed, so clicking a result's name again doesn't either.
+/// #89 #2295: clicking a selected search result's name again renames it, as in a folder. The first
+/// result, which only counts as selected until one is chosen, is selected by the first click.
 #[gpui::test]
-fn click_to_rename_not_in_search_results(cx: &mut TestAppContext) {
+fn click_to_rename_in_search_results(cx: &mut TestAppContext) {
     use gpui::Modifiers;
     let (view, cx) = click_rename_setup(cx, Arc::default());
     let report = name_at(cx, "name:report.docx");
@@ -538,12 +576,15 @@ fn click_to_rename_not_in_search_results(cx: &mut TestAppContext) {
     cx.simulate_input("report");
     wait_until(cx, &view, "search results", |v| final_hits(v).len() == 1);
     let hit = name_at(cx, "name:report.docx");
-    for _ in 0..2 {
-        cx.simulate_click(hit, Modifiers::none());
-        past_double_click_time(cx);
-    }
+    cx.simulate_click(hit, Modifiers::none());
+    past_double_click_time(cx);
+    assert_eq!(renaming(&view, cx), None, "the click that selects");
+    cx.simulate_click(hit, Modifiers::none());
+    past_double_click_time(cx);
+    assert_eq!(renaming(&view, cx).as_deref(), Some("report.docx"));
+    cx.simulate_keystrokes("escape");
     assert_eq!(renaming(&view, cx), None);
-    assert!(view.update(cx, |v, _| v.search.mode));
+    assert!(view.update(cx, |v, _| v.search.mode), "still searching");
 }
 
 /// A name longer than any folder can hold (256 characters pasted into the box, #645) is cut to

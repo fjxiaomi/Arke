@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! GPUI tests: icons and thumbnails.
 
 use super::*;
@@ -38,7 +42,7 @@ fn a_disk_plugged_in_later_gets_thumbnails(cx: &mut TestAppContext) {
 }
 
 /// A program's or a shortcut's own icon is as big as a thumbnail in the icons view, and as big as
-/// its name leaves room for on the photo wall (#2315); a shortcut's has no second arrow.
+/// its name leaves room for on the photo wall (#2315, #2441); a shortcut's has no second arrow.
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn a_files_own_icon_fills_its_tile(cx: &mut TestAppContext) {
@@ -78,12 +82,15 @@ fn a_files_own_icon_fills_its_tile(cx: &mut TestAppContext) {
         cx.run_until_parked();
         let shown = icon(cx);
         let tile = cx.debug_bounds("photo-0").expect("the tile");
+        let caption = cx
+            .debug_bounds("photo-name")
+            .expect("its name shows without the mouse over it");
         assert!(
-            shown.size.width > tile.size.width / 2.,
-            "{name}: {shown:?} on {tile:?}"
+            tile.contains(&shown.origin) && shown.bottom() <= caption.top(),
+            "{name}: {shown:?} over {caption:?} on {tile:?}"
         );
         assert!(
-            tile.contains(&shown.origin) && tile.contains(&shown.bottom_right()),
+            shown.size.width > tile.size.width * 0.75,
             "{name}: {shown:?} on {tile:?}"
         );
     }
@@ -174,14 +181,14 @@ fn per_file_icon_types_are_asked_per_file() {
     let dir = Path::new(r"C:\cad");
     let (tx, rx) = flume::unbounded::<()>();
     let caller = std::thread::current().id();
-    crate::media::start_icon_probe(
+    crate::type_facts::OWN_ICON.start(
         move |ext| {
             assert_ne!(
                 std::thread::current().id(),
                 caller,
                 "read on the asking thread"
             );
-            (ext == "dwf").then(|| "\"%1\"".to_owned())
+            ext == "dwf"
         },
         move || {
             let _ = tx.send(());
@@ -503,7 +510,7 @@ fn grid_view_shows_office_thumbnails(cx: &mut TestAppContext) {
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn types_with_a_thumbnail_handler_ask_windows(cx: &mut TestAppContext) {
     let caller = std::thread::current().id();
-    crate::media::start_handler_probe(
+    crate::type_facts::THUMBNAILS.start(
         move |ext| {
             assert_ne!(
                 std::thread::current().id(),
@@ -1078,7 +1085,7 @@ fn design_files_show_the_thumbnail_they_carry(cx: &mut TestAppContext) {
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn design_files_without_a_thumbnail_ask_their_provider(cx: &mut TestAppContext) {
-    crate::media::start_handler_probe(|ext| matches!(ext, "psd" | "ai"), || {});
+    crate::type_facts::THUMBNAILS.start(|ext| matches!(ext, "psd" | "ai"), || {});
     let fs = FakeFs::new();
     fs.insert_dir(
         r"C:\art1567",
@@ -1294,6 +1301,55 @@ fn customized_folders_show_their_own_icon(cx: &mut TestAppContext) {
     .join()
     .unwrap();
     assert_eq!(ini, utf16(cover), "desktop.ini is left as it was");
+}
+
+/// The sidebar's tree shows a subfolder's own icon as the list does (#2481), reading only for the
+/// rows on screen: a folder of the tree can have hundreds.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "desktop.ini and Windows paths")]
+fn the_tree_shows_folders_own_icons_for_the_rows_on_screen(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    let names: Vec<String> = (0..200).map(|i| format!("f{i:03}")).collect();
+    fs.insert_dir(r"C:\art2481", vec![dir("b")]);
+    fs.insert_dir(
+        r"C:\art2481\b",
+        names
+            .iter()
+            .map(|name| Entry::new(name.as_str(), EntryKind::Dir, 0, None, 0x11))
+            .collect(),
+    );
+    for name in &names {
+        fs.set_content(
+            format!(r"C:\art2481\b\{name}\desktop.ini"),
+            b"[.ShellClassInfo]\r\nIconResource=cover.ico,0\r\n".to_vec(),
+        );
+    }
+    let shell = Arc::new(FakeShell::default());
+    let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"C:\art2481");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\art2481"));
+    wait_until(cx, &view, "sidebar", |v| !v.places.is_empty());
+    let b = PathBuf::from(r"C:\art2481\b");
+    let pin = b.clone();
+    cx.update(|_, cx| {
+        crate::settings::SettingsStore::global(cx)
+            .update(cx, |s, cx| s.update(move |st| st.pinned = vec![pin], cx));
+    });
+    let chevron: &'static str = format!("fchev-0-{}", b.display()).leak();
+    draw_until(cx, "the pinned folder's arrow", |cx| {
+        cx.debug_bounds(chevron).is_some()
+    });
+    click_drawn(cx, chevron);
+    draw_until(cx, "the first subfolder's own icon", |cx| {
+        cx.debug_bounds("folder-icon own f000").is_some()
+    });
+    draw_frames(cx, 20);
+    let asked = shell.resource_icons.lock().clone();
+    let last = PathBuf::from(r"C:\art2481\b\f199\cover.ico");
+    assert!(
+        asked.iter().all(|(file, ..)| *file != last),
+        "a row out of view reads nothing"
+    );
 }
 
 /// A folder given its icon while Arke runs shows it once the shell says icons changed, or on F5
@@ -1629,8 +1685,9 @@ fn a_cached_thumbnail_on_a_share_does_not_wait_for_its_turn(cx: &mut TestAppCont
             rgba: vec![255; 48],
         })
     });
+    // Either may be first: the kept one waits for nothing.
     draw_with_clock(cx, "the kept thumbnail while the first read hangs", |cx| {
-        thumbnails_made(&view, cx) == 1
+        thumbnails_made(&view, cx) == 1 && !fs.read_paths().is_empty()
     });
     assert_eq!(
         fs.read_paths(),
@@ -1729,8 +1786,9 @@ fn picture_folder(name: &str, secs: u64) -> Entry {
 
 /// A folder that holds pictures shows the first of them on its icon in the icons view (#324),
 /// tucked into the folder: a `folder.*` or `cover.*` first, then the pictures by name, two at
-/// most. Each folder's listing is read once; a folder with none keeps its plain icon; a folder
-/// with an icon of its own and an online-only cloud folder aren't read at all.
+/// most. Each folder's listing is read once; one with none shows the type of a file in it, one
+/// with nothing in it is drawn empty (#2185), and one with only folders keeps its plain icon; a
+/// folder with an icon of its own and an online-only cloud folder aren't read at all.
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn folders_show_the_pictures_they_hold(cx: &mut TestAppContext) {
@@ -1742,6 +1800,8 @@ fn folders_show_the_pictures_they_hold(cx: &mut TestAppContext) {
             plain("Cloud", 0x40_0010),
             plain("Custom", 0x11),
             plain("Empty", 0x10),
+            plain("Folders", 0x10),
+            plain("Text", 0x10),
             plain("Trip", 0x10),
             plain("Tune", 0x10),
         ],
@@ -1760,7 +1820,9 @@ fn folders_show_the_pictures_they_hold(cx: &mut TestAppContext) {
         r"C:\album324\Tune",
         vec![file("a.png", 100), file("b.png", 100), hidden_cover],
     );
-    fs.insert_dir(r"C:\album324\Empty", vec![file("x.txt", 10)]);
+    fs.insert_dir(r"C:\album324\Empty", Vec::new());
+    fs.insert_dir(r"C:\album324\Folders", vec![dir("more")]);
+    fs.insert_dir(r"C:\album324\Text", vec![file("x.txt", 10)]);
     fs.insert_dir(r"C:\album324\Cloud", vec![file("a.png", 100)]);
     fs.insert_dir(r"C:\album324\Custom", vec![file("a.png", 100)]);
     for pic in [
@@ -1778,16 +1840,13 @@ fn folders_show_the_pictures_they_hold(cx: &mut TestAppContext) {
     wait_until(cx, &view, "load", loaded(r"C:\album324"));
 
     cx.simulate_keystrokes("ctrl-shift-2");
-    let expected = vec![
-        (
-            PathBuf::from(r"C:\album324\Trip"),
-            MediaKind::FolderPictures,
-        ),
-        (
-            PathBuf::from(r"C:\album324\Tune"),
-            MediaKind::FolderPictures,
-        ),
-    ];
+    let expected: Vec<(PathBuf, MediaKind)> = ["Empty", "Text", "Trip", "Tune"]
+        .iter()
+        .map(|name| {
+            let path = Path::new(r"C:\album324").join(name);
+            (path, MediaKind::FolderPictures)
+        })
+        .collect();
     draw_until(cx, "the folders' pictures", |cx| {
         view.update(cx, |v, cx| v.media.read(cx).loaded()) == expected
     });
@@ -1796,6 +1855,8 @@ fn folders_show_the_pictures_they_hold(cx: &mut TestAppContext) {
         picture_reads("C:\\album324"),
         [
             PathBuf::from(r"C:\album324\Empty"),
+            PathBuf::from(r"C:\album324\Folders"),
+            PathBuf::from(r"C:\album324\Text"),
             PathBuf::from(r"C:\album324\Trip"),
             PathBuf::from(r"C:\album324\Tune"),
         ],
@@ -1990,7 +2051,7 @@ fn only_visible_folders_are_read_and_scrolling_cancels_the_rest(cx: &mut TestApp
 fn a_changed_folder_gets_its_picture(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\change324", vec![picture_folder("Trip", 1)]);
-    fs.insert_dir(r"C:\change324\Trip", vec![file("notes.txt", 10)]);
+    fs.insert_dir(r"C:\change324\Trip", vec![dir("notes")]);
     let shell = Arc::new(FakeShell::default());
     let (view, cx) = setup(cx, Arc::clone(&fs), shell, r"C:\change324");
     wait_until(cx, &view, "load", loaded(r"C:\change324"));

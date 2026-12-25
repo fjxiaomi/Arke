@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! [`crate::platform::sys`] where Arke isn't ported, grouped as there. What each answers follows
 //! the rule of the module above: nothing found, nothing done, unsupported, or a neutral default.
 
@@ -276,6 +280,11 @@ pub(crate) fn label_app_window(_window: WindowRef) {}
 /// Takes Arke's taskbar identity for this process: none here.
 pub(crate) fn take_taskbar_identity() {}
 
+/// Whether Shift is held now: never known here.
+pub(crate) const fn shift_down() -> bool {
+    false
+}
+
 /// What the UI thread is busy with: GPUI's message loop keeps no mark here, so never known (and
 /// the stall log doesn't start).
 pub(crate) fn ui_activity() -> Option<crate::ui_stall::UiSample> {
@@ -326,6 +335,11 @@ pub(crate) fn open_in_explorer(_target: &str) -> bool {
 #[cfg(not(target_os = "linux"))] // Ported: `linux/sys.rs`.
 pub(crate) fn run_elevated(_exe: &Path, _args: &str) -> io::Result<u32> {
     Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Whether running something as administrator failed because the answer was no.
+pub(crate) fn elevation_declined(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied
 }
 
 /// The Windows version: none here.
@@ -874,6 +888,12 @@ pub(crate) fn registered_default_icon(_ext: &str) -> Option<String> {
 /// Whether the system has a thumbnail provider for files of type `ext`: none known here.
 #[cfg(not(target_os = "linux"))] // Ported: `linux/icons.rs`.
 pub(crate) fn has_thumbnail_handler(_ext: &str) -> bool {
+    false
+}
+
+/// Whether files dropped on a file of type `ext` run it with them: File Explorer's way with
+/// scripts, which no other system has.
+pub(crate) const fn runs_with_dropped_files(_ext: &str) -> bool {
     false
 }
 
