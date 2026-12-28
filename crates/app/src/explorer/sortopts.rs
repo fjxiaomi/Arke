@@ -31,6 +31,9 @@
 //! through the rows, straight up and down among the columns, and into other choices side by side
 //! on the one in use; Left and Right go between those in a row, and into and out of the submenu,
 //! which Enter and Space open too, on its current choice.
+//!
+//! The button, the directions, the track of columns and the panels are drawn by `sort_flyout.rs`,
+//! which the Recycle Bin's Sort flyout is made of too (#1042).
 
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -39,27 +42,25 @@ use std::rc::Rc;
 use arke_core::{SortColumn, SortSpec};
 use gpui::{
     AnimationExt as _, AnyElement, App, AvailableSpace, Bounds, ClickEvent, Context, Div,
-    ElementId, FontWeight, MouseButton, MouseDownEvent, Pixels, ScrollHandle, Stateful, Task,
-    Window, anchored, canvas, deferred, div, point, prelude::*, px, svg,
+    ElementId, FontWeight, Pixels, ScrollHandle, Stateful, Task, Window, canvas, div, prelude::*,
+    px, svg,
 };
-use rust_i18n::t;
 
 use super::Explorer;
-use super::toolbar::{Choice, Mark, ToolbarStop as _};
+use super::sort_flyout::{
+    ChoiceRow, FLYOUT_W, FlyoutChoice, Looks, SORT_BUTTON, Track, around_rows, column_track,
+    columns_width, direction_track, heading, panel_width, sort_control, sort_dialog, sort_heading,
+    step_beside, step_rows, surface, wide_track,
+};
+use super::toolbar::{Choice, Mark};
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
+use crate::prefs::{Col, SORT_COLUMNS};
 use crate::settings::FolderOrder;
 use crate::theme;
-use crate::workspace::TooltipBelowExt as _;
 
-/// The flyout's narrowest and widest, at 100%: in between, as wide as its longest row needs.
-const FLYOUT_W: (f32, f32) = (260., 400.);
-
-/// The same for the submenu.
+/// The submenu's narrowest and widest, at 100%, as [`FLYOUT_W`] is the flyout's.
 const SUBMENU_W: (f32, f32) = (190., 400.);
-
-/// How many columns are side by side in a row of the track of them.
-const ACROSS: usize = 2;
 
 /// Where folders can go, in the order Settings lists them.
 const FOLDER_ORDERS: [FolderOrder; 3] = [
@@ -100,52 +101,14 @@ const fn folder_order_key(order: FolderOrder) -> &'static str {
     }
 }
 
-/// The columns offered, in the order of the Files app's menu and then the extra ones. Link target
-/// has nothing to sort by (see `Col::sort_column`).
-pub(crate) const SORT_COLUMNS: [SortColumn; 10] = [
-    SortColumn::Name,
-    SortColumn::Modified,
-    SortColumn::Type,
-    SortColumn::Size,
-    SortColumn::Created,
-    SortColumn::Extension,
-    SortColumn::Attributes,
-    SortColumn::Dimensions,
-    SortColumn::Length,
-    SortColumn::Bitrate,
-];
-
 /// The column's name, as its Details header shows it.
 pub(super) fn column_label(column: SortColumn) -> Cow<'static, str> {
-    match column {
-        SortColumn::Name => t!("col.name"),
-        SortColumn::Modified => t!("col.modified"),
-        SortColumn::Type => t!("col.type"),
-        SortColumn::Size => t!("col.size"),
-        SortColumn::Created => t!("col.created"),
-        SortColumn::Extension => t!("col.extension"),
-        SortColumn::Attributes => crate::prefs::attributes_title(),
-        SortColumn::Dimensions => t!("col.dimensions"),
-        // The preview's "Length" row names it already.
-        SortColumn::Length => t!("preview.duration"),
-        SortColumn::Bitrate => t!("preview.bitrate"),
-    }
+    Col::of_sort(column).label()
 }
 
 /// Short stable name, for test selectors.
 const fn column_key(column: SortColumn) -> &'static str {
-    match column {
-        SortColumn::Name => "name",
-        SortColumn::Modified => "modified",
-        SortColumn::Type => "type",
-        SortColumn::Size => "size",
-        SortColumn::Created => "created",
-        SortColumn::Extension => "extension",
-        SortColumn::Attributes => "attributes",
-        SortColumn::Dimensions => "dimensions",
-        SortColumn::Length => "length",
-        SortColumn::Bitrate => "bitrate",
-    }
+    Col::of_sort(column).key()
 }
 
 /// One entry of the "Group by" list (#402, #995). The flyout, its keyboard order and Settings'
@@ -215,39 +178,16 @@ fn submenu_picks(columns: &[SortColumn]) -> impl Iterator<Item = GroupPick> {
         .filter(|pick| !matches!(pick, GroupPick::Off | GroupPick::BySort))
 }
 
-/// Choices drawn side by side: a row for Up and Down, which Left and Right go through.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SideBySide {
-    Direction,
-    /// This row of the track of columns, the flyout's or the submenu's.
-    Columns(usize),
-    Grouping,
-    Folders,
-}
-
-/// The row side by side that the choice `at` of `choices` is in, if it is in one.
-fn side_by_side(choices: &[Choice], at: usize) -> Option<SideBySide> {
-    let column = |c: &Choice| matches!(c, Choice::SortBy(_) | Choice::GroupBy(Some(_)));
-    match choices.get(at)? {
-        Choice::SortOrder(_) => Some(SideBySide::Direction),
-        Choice::GroupOff | Choice::GroupBy(None) | Choice::GroupOther => Some(SideBySide::Grouping),
-        Choice::FolderOrder(_) => Some(SideBySide::Folders),
-        choice if column(choice) => {
-            let first = choices.iter().position(column)?;
-            Some(SideBySide::Columns((at - first) / ACROSS))
+impl FlyoutChoice for Choice {
+    fn track(self) -> Option<Track> {
+        match self {
+            Self::SortOrder(_) => Some(Track::Direction),
+            Self::SortBy(_) | Self::GroupBy(Some(_)) => Some(Track::Columns),
+            Self::GroupOff | Self::GroupBy(None) | Self::GroupOther => Some(Track::Grouping),
+            Self::FolderOrder(_) => Some(Track::Folders),
+            _ => None,
         }
-        _ => None,
     }
-}
-
-/// The first choice of the row side by side that the choice `at` of `choices` is in.
-fn row_start(choices: &[Choice], at: usize) -> usize {
-    let row = side_by_side(choices, at);
-    (0..=at)
-        .rev()
-        .take_while(|ix| side_by_side(choices, *ix) == row)
-        .last()
-        .unwrap_or(at)
 }
 
 /// Where `choice` is among the children of its list's scroll area, which holds the headings and
@@ -309,11 +249,6 @@ impl SortOptions {
     }
 }
 
-/// What the flyout's width holds besides its rows' content: its own padding and theirs.
-fn around_rows() -> Pixels {
-    theme::s_8() * 4.
-}
-
 /// A box and the gap after it, before its text.
 fn before_text() -> Pixels {
     theme::icon() + theme::s_8()
@@ -325,17 +260,9 @@ fn box_width(label: &str, window: &Window) -> Pixels {
     before_text() + text.ceil() + px(1.)
 }
 
-/// How wide the track of `columns` is when no name is cut, in bold as the one in use is.
-fn columns_width(columns: &[SortColumn], window: &Window) -> Pixels {
-    let widest = columns
-        .iter()
-        .map(|column| {
-            let label = column_label(*column);
-            super::details::text_width(window, &label, theme::fs_13(), theme::FW_STRONG)
-        })
-        .max()
-        .unwrap_or_default();
-    (widest.ceil() + px(1.) + theme::s_8() * 2.) * 2. + theme::s_2() * 3.
+/// The names of `columns`.
+fn column_labels(columns: &[SortColumn]) -> impl Iterator<Item = Cow<'static, str>> {
+    columns.iter().map(|column| column_label(*column))
 }
 
 /// How wide a track of segments with these `texts` is when none is cut: their padding, the gaps
@@ -364,34 +291,21 @@ fn segments_width(texts: &[&str], chevron: bool, window: &Window) -> Pixels {
 /// box for the subfolders. The same whatever is picked.
 fn flyout_width(columns: &[SortColumn], window: &Window) -> Pixels {
     let (off, by_sort) = (GroupPick::Off.label(), GroupPick::BySort.label());
-    let grouping = columns
-        .iter()
-        .map(|column| column_label(*column))
+    let grouping = column_labels(columns)
         .chain([t!("menu.group_other")])
         .map(|other| segments_width(&[&off, &by_sort, &other], true, window))
         .max()
         .unwrap_or_default();
     let folders = FOLDER_ORDERS.map(folder_order_short);
     let folders = segments_width(&folders.each_ref().map(|name| &**name), false, window);
-    let rows = columns_width(columns, window)
+    let rows = columns_width(column_labels(columns), window)
         .max(grouping)
         .max(folders)
         .max(box_width(&t!("sort.subfolders"), window));
-    (around_rows() + rows).clamp(
-        theme::width_for_text(FLYOUT_W.0),
-        theme::width_for_text(FLYOUT_W.1),
-    )
+    panel_width(rows, FLYOUT_W)
 }
 
-/// A column or a box as drawn: its element id, test selector, name and what picking it does.
-struct ChoiceRow {
-    id: ElementId,
-    selector: String,
-    label: Cow<'static, str>,
-    choice: Choice,
-}
-
-impl ChoiceRow {
+impl ChoiceRow<Choice> {
     fn column(column: SortColumn) -> Self {
         Self {
             id: ("sort-by", column as usize).into(),
@@ -443,14 +357,7 @@ impl Explorer {
 
     /// Whether the folder can be sorted by `column` (see [`Self::sort_columns`]).
     pub(super) fn sort_offered(&self, column: SortColumn) -> bool {
-        !(self.off_disk()
-            && matches!(
-                column,
-                SortColumn::Created
-                    | SortColumn::Dimensions
-                    | SortColumn::Length
-                    | SortColumn::Bitrate
-            ))
+        !(self.off_disk() && (column == SortColumn::Created || column.is_read()))
     }
 
     /// Opens or closes the flyout from the keyboard or a screen reader: open, it takes the focus
@@ -462,7 +369,7 @@ impl Explorer {
         if self.sort_options.open {
             self.sort_options.scroll.scroll_to_item(child_at(choice));
         }
-        self.flyout_by_key(self.sort_options.open, at, "sort-options", window, cx);
+        self.flyout_by_key(self.sort_options.open, at, SORT_BUTTON, window, cx);
     }
 
     /// Opens or closes the flyout.
@@ -542,7 +449,7 @@ impl Explorer {
         if self.flyout_held(window) {
             self.flyout.at = at;
         } else {
-            self.flyout_by_key(true, at, "sort-options", window, cx);
+            self.flyout_by_key(true, at, SORT_BUTTON, window, cx);
         }
         if !self.close_sort_submenu(cx) {
             self.open_sort_submenu(true, cx);
@@ -623,9 +530,7 @@ impl Explorer {
         choice != Choice::FoldersOwnGroup || self.group_choice().folders_own_counts(&self.sort)
     }
 
-    /// Up or Down from choice `at` of `choices`: choices side by side are one row, entered on the
-    /// one in use. Among the columns it goes straight up and down, and into them on the first of
-    /// the row. The ends don't wrap round.
+    /// Up or Down from choice `at` of `choices` ([`step_rows`]).
     pub(super) fn sort_flyout_step(
         &self,
         choices: &[Choice],
@@ -633,33 +538,7 @@ impl Explorer {
         down: bool,
         cx: &App,
     ) -> usize {
-        let here = side_by_side(choices, at);
-        let other = |ix: &usize| here.is_none() || side_by_side(choices, *ix) != here;
-        let to = if down {
-            (at + 1..choices.len()).find(other)
-        } else {
-            (0..at).rev().find(other)
-        };
-        let Some(to) = to else {
-            return at;
-        };
-        let entered = side_by_side(choices, to);
-        let in_row = |ix: &usize| side_by_side(choices, *ix) == entered;
-        match entered {
-            None => to,
-            Some(SideBySide::Columns(_)) => {
-                let across = match here {
-                    Some(SideBySide::Columns(_)) => at - row_start(choices, at),
-                    _ => 0,
-                };
-                let first = row_start(choices, to);
-                // The last row may have no column there.
-                Some(first + across).filter(in_row).unwrap_or(first)
-            }
-            Some(_) => (0..choices.len())
-                .find(|ix| in_row(ix) && self.sort_choice_on(choices[*ix], cx))
-                .unwrap_or(to),
-        }
+        step_rows(choices, at, down, &|choice| self.sort_choice_on(choice, cx))
     }
 
     /// Left or Right (`right`) on choice `at` of `choices`: between choices side by side, into the
@@ -675,14 +554,7 @@ impl Explorer {
             self.open_sort_submenu(true, cx);
             return;
         }
-        let row = side_by_side(choices, at);
-        let to = if right {
-            Some(at + 1)
-        } else {
-            at.checked_sub(1)
-        };
-        let next = to.filter(|to| row.is_some() && side_by_side(choices, *to) == row);
-        if let Some(to) = next {
+        if let Some(to) = step_beside(choices, at, right) {
             self.flyout.at = to;
             cx.notify();
         } else if !right {
@@ -729,114 +601,27 @@ impl Explorer {
         self.set_sort(sort, cx);
     }
 
-    /// The Sort button with the open flyout under it. Beside the sort icon, a small arrow shows
-    /// the direction, as in the column headers.
+    /// The Sort button with the open flyout under it ([`sort_control`]).
     pub(super) fn render_sort_options(
         &self,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let open = self.sort_options.open;
-        // Up for ascending, as the header's arrow.
-        let turn = if self.sort.ascending {
-            -std::f32::consts::FRAC_PI_2
-        } else {
-            std::f32::consts::FRAC_PI_2
-        };
-        let arrow = svg()
-            .path(Icon::ChevronRight.path())
-            .size(theme::icon_sm())
-            .flex_none()
-            .text_color(if open {
-                theme::text()
-            } else {
-                theme::text_subtle()
-            })
-            .with_transformation(gpui::Transformation::rotate(gpui::radians(turn)));
-        let button = div()
-            .id("sort-options")
-            .debug_selector(|| "sort-options".to_owned())
-            .a11y_button(t!("view.sort"))
-            .a11y_open_close(open, cx.entity().downgrade(), |this, window, cx| {
-                this.toggle_sort_options_by_key(window, cx);
-            })
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .gap(theme::s_2())
-            .h(theme::h_ctl_sm())
-            .px(theme::s_6())
-            .rounded(theme::r_8())
-            .cursor_pointer()
-            .when(open, |d| d.bg(theme::wash_strong()))
-            .when(!open, |d| d.hover(|s| s.bg(theme::wash())))
-            .child(
-                svg()
-                    .path(Icon::Sort.path())
-                    .size(theme::icon())
-                    .flex_none()
-                    .text_color(if open {
-                        theme::text()
-                    } else {
-                        theme::text_subtle()
-                    }),
-            )
-            .child(arrow)
-            // Opens on press, like a menu; the scrim closes it again.
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    this.toggle_sort_options(cx);
-                    this.flyout_return("sort-options", window, cx);
-                }),
-            )
-            .toolbar_menu("sort-options", {
-                let this = cx.entity().downgrade();
-                move |window, cx| {
-                    let _ = this.update(cx, |this, cx| this.toggle_sort_options_by_key(window, cx));
-                }
-            })
-            .when(!open, |d| d.tooltip_below(t!("view.sort")));
-        let mut root = div().relative().flex_none().child(button);
-        if open {
-            let viewport = window.viewport_size();
-            let scrim = deferred(
-                anchored().position(point(px(0.), px(0.))).child(
-                    div()
-                        .id("sort-options-scrim")
-                        .w(viewport.width)
-                        .h(viewport.height)
-                        .occlude()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.close_sort_options(cx);
-                                this.flyout_return("sort-options", window, cx);
-                            }),
-                        ),
-                ),
-            )
-            .with_priority(1);
-            let panel = crate::motion::appear(
-                div().child(self.sort_options_panel(window, cx)),
-                "sort-options-appear",
-                0.,
-                -crate::motion::NUDGE,
-            );
-            root = root.child(scrim).child(Self::view_options_flyout(panel));
-        } else if let Some(ghost) = &self.sort_options.closing {
-            let panel = crate::motion::leave(
-                div().child(self.sort_options_panel(window, cx)),
-                ghost.id("sort-options-leave"),
-                0.,
-                -crate::motion::NUDGE,
-            );
-            root = root.child(Self::view_options_flyout(panel));
-        }
-        root.into_any_element()
+        let options = &self.sort_options;
+        let panel = (options.open || options.closing.is_some())
+            .then(|| self.sort_options_panel(window, cx).into_any_element());
+        sort_control(
+            self.sort.ascending,
+            (options.open, options.closing.as_ref()),
+            |this: &mut Self, window, cx| {
+                this.toggle_sort_options(cx);
+                this.flyout_return(SORT_BUTTON, window, cx);
+            },
+            Self::toggle_sort_options_by_key,
+            panel,
+            window,
+            cx,
+        )
     }
 
     /// The flyout, and its submenu when one is open. They are one dialog for screen readers, which
@@ -863,23 +648,20 @@ impl Explorer {
         let room = width - around_rows();
         // Where each is among them: `child_at`.
         let mut rows: Vec<AnyElement> = Vec::with_capacity(8);
-        rows.push(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(theme::s_8())
-                .child(
-                    heading("sort-heading", t!("settings.sort_by"))
-                        .flex_1()
-                        .ml(theme::s_8()),
-                )
-                .child(self.direction_buttons(&mark, cx))
-                .into_any_element(),
-        );
+        let directions = direction_track(
+            [true, false].map(Choice::SortOrder),
+            &Looks {
+                on: &|choice: Choice| self.sort_choice_on(choice, cx),
+                mark: &mark,
+            },
+            Self::pick_choice,
+            cx,
+        )
+        .on_hover(Self::hovering(false, cx));
+        rows.push(sort_heading(directions));
         let cells = offered.iter().copied().map(ChoiceRow::column);
         rows.push(
-            self.column_track("sort-columns", cells, room, &mark, window, cx)
+            self.columns_to_pick("sort-columns", cells, room, &mark, window, cx)
                 .a11y(gpui::Role::Group, t!("settings.sort_by"))
                 .on_hover(Self::hovering(false, cx))
                 .into_any_element(),
@@ -910,71 +692,28 @@ impl Explorer {
         .child(record_bounds(&drawn_at));
         let submenu = submenu
             .map(|open| self.render_sort_submenu(open, &offered, (drawn_at, opener), window, cx));
-        div()
-            .id("sort-options-panel")
-            .a11y(gpui::Role::Dialog, t!("view.sort"))
+        sort_dialog()
             .map(|d| self.flyout_keys(self.sort_options.open, d, window, cx))
-            .relative()
             .child(flyout)
             .children(submenu)
     }
 
-    /// The columns, two in a row in one track as wide as `room`, the one in use raised as in the
-    /// other tracks, and in bold: to sort by in the flyout, to group by in its submenu. A name too
-    /// long for its half ends in "…" and shows whole in a tooltip.
-    fn column_track(
+    /// The track of `columns` ([`column_track`]): to sort by in the flyout, to group by in its
+    /// submenu.
+    fn columns_to_pick(
         &self,
         id: &'static str,
-        columns: impl Iterator<Item = ChoiceRow>,
+        columns: impl Iterator<Item = ChoiceRow<Choice>>,
         room: Pixels,
         mark: &dyn Fn(Choice) -> Mark,
         window: &Window,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> Stateful<Div> {
-        // Each has half the track, less its padding, the gap between them and their own padding.
-        let text_room = (room - theme::s_2() * 3.) * 0.5 - theme::s_8() * 2.;
-        let cell = |column: ChoiceRow| {
-            let ChoiceRow {
-                id,
-                selector,
-                label,
-                choice,
-            } = column;
-            let on = self.sort_choice_on(choice, cx);
-            let weight = if on {
-                theme::FW_STRONG
-            } else {
-                theme::fw_text()
-            };
-            let cut =
-                super::details::text_width(window, &label, theme::fs_13(), weight) > text_room;
-            let tip = cut.then(|| label.to_string());
-            super::viewopts::text_segment(
-                (id, selector, label),
-                on,
-                mark(choice),
-                theme::h_ctl_sm(),
-                cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.pick_choice(choice, window, cx);
-                }),
-            )
-            .justify_start()
-            .px(theme::s_8())
-            .text_size(theme::fs_13())
-            .text_color(theme::text())
-            .font_weight(weight)
-            .when(on, |d| d.bg(theme::segment_thumb_on_overlay()))
-            .when_some(tip, |d, tip| d.tooltip(crate::workspace::tooltip(tip)))
+        let looks = Looks {
+            on: &|choice: Choice| self.sort_choice_on(choice, cx),
+            mark,
         };
-        let mut cells = columns.map(cell).peekable();
-        let mut rows: Vec<Div> = Vec::new();
-        while cells.peek().is_some() {
-            let row: Vec<_> = cells.by_ref().take(ACROSS).collect();
-            // One alone in the last row stays as wide as the others.
-            let empty = (row.len()..ACROSS).map(|_| div().flex_1());
-            rows.push(div().flex().gap(theme::s_2()).children(row).children(empty));
-        }
-        wide_track(id).flex_col().children(rows)
+        column_track(id, columns, room, &looks, Self::pick_choice, window, cx)
     }
 
     /// A check box in the flyout or the submenu: folders as a group of their own, and the
@@ -983,7 +722,7 @@ impl Explorer {
     /// change nothing is grey ([`Self::sort_choice_usable`]).
     fn box_row(
         &self,
-        row: ChoiceRow,
+        row: ChoiceRow<Choice>,
         (claim, ring): Mark,
         room: Pixels,
         window: &Window,
@@ -1052,69 +791,6 @@ impl Explorer {
                         this.pick_choice(choice, window, cx);
                     }))
             })
-    }
-
-    /// Ascending and Descending: an arrow up and one down, side by side at the end of the first
-    /// heading; a tooltip and screen readers have their names.
-    fn direction_buttons(
-        &self,
-        mark: &dyn Fn(Choice) -> Mark,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let buttons = [true, false].map(|ascending| {
-            let (key, label, turn) = if ascending {
-                ("sort-ascending", t!("settings.ascending"), 0.)
-            } else {
-                (
-                    "sort-descending",
-                    t!("settings.descending"),
-                    std::f32::consts::PI,
-                )
-            };
-            let choice = Choice::SortOrder(ascending);
-            let on = self.sort_choice_on(choice, cx);
-            let (claim, ring) = mark(choice);
-            div()
-                .id(key)
-                .debug_selector(move || key.to_owned())
-                .a11y(gpui::Role::RadioButton, label.clone())
-                .aria_toggled(crate::a11y::toggled(on))
-                .when(
-                    claim,
-                    gpui::StatefulInteractiveElement::aria_active_descendant,
-                )
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(theme::h_ctl_xs())
-                .px(theme::s_8())
-                .cursor_pointer()
-                .map(|d| crate::components::segment(d, on, theme::text_muted()))
-                .when(on, |d| d.bg(theme::segment_thumb_on_overlay()))
-                .when(ring, |d| d.shadow(crate::theme::focus_ring()))
-                .child(
-                    svg()
-                        .path(Icon::ArrowUp.path())
-                        .size(theme::icon_sm())
-                        .flex_none()
-                        .text_color(if on {
-                            theme::text()
-                        } else {
-                            theme::text_subtle()
-                        })
-                        .with_transformation(gpui::Transformation::rotate(gpui::radians(turn))),
-                )
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.pick_choice(choice, window, cx);
-                }))
-                .on_hover(Self::hovering(false, cx))
-                .tooltip(crate::workspace::tooltip(label.into_owned()))
-        });
-        track("sort-direction")
-            .a11y(gpui::Role::Group, t!("settings.sort_direction"))
-            .mr(theme::s_8())
-            .children(buttons)
-            .into_any_element()
     }
 
     /// The groupings side by side: not grouped, by the sort's column, and "Other", which shows the
@@ -1259,18 +935,15 @@ impl Explorer {
             }
         };
         let own = ChoiceRow::group(GroupPick::FoldersOwn);
-        let widest = columns_width(offered, window).max(box_width(&own.label, window));
-        let width = (around_rows() + widest).clamp(
-            theme::width_for_text(SUBMENU_W.0),
-            theme::width_for_text(SUBMENU_W.1),
-        );
+        let columns = columns_width(column_labels(offered), window);
+        let width = panel_width(columns.max(box_width(&own.label, window)), SUBMENU_W);
         let room = width - around_rows();
         let cells = offered
             .iter()
             .map(|column| ChoiceRow::group(GroupPick::By(*column)));
         // Where each is among them: `child_at`.
         let rows: Vec<AnyElement> = vec![
-            self.column_track("group-columns", cells, room, &mark, window, cx)
+            self.columns_to_pick("group-columns", cells, room, &mark, window, cx)
                 .into_any_element(),
             separator().into_any_element(),
             // A switch beside the choices.
@@ -1350,43 +1023,6 @@ fn beside(panel: AnyElement, (flyout, opener): DrawnAt, opens_left: Rc<Cell<bool
     .into_any_element()
 }
 
-/// A panel of the flyout or of its submenu, `width` wide. Its rows scroll in `scroll` in a window
-/// too low for them.
-fn surface(
-    id: &'static str,
-    width: Pixels,
-    scroll: &ScrollHandle,
-    rows: Vec<AnyElement>,
-    window: &Window,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .debug_selector(move || id.to_owned())
-        .occlude()
-        .relative()
-        .w(width)
-        .max_h(window.viewport_size().height - theme::s_8() * 2.)
-        .p(theme::s_8())
-        .flex()
-        .flex_col()
-        .rounded(theme::r_12())
-        .bg(theme::overlay())
-        .shadow(theme::elev_3())
-        .text_size(theme::fs_14())
-        .text_color(theme::text())
-        .child(
-            div()
-                .id("rows")
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .gap(theme::s_2())
-                .overflow_y_scroll()
-                .track_scroll(scroll)
-                .children(rows),
-        )
-}
-
 /// Sets `at` to where its parent is drawn, as it is drawn.
 fn record_bounds(at: &Rc<Cell<Bounds<Pixels>>>) -> impl IntoElement + use<> {
     let at = Rc::clone(at);
@@ -1397,20 +1033,6 @@ fn record_bounds(at: &Rc<Cell<Bounds<Pixels>>>) -> impl IntoElement + use<> {
         .size_full()
 }
 
-/// A track for choices.
-fn track(id: &'static str) -> Stateful<Div> {
-    crate::components::Segmented::new()
-        .into_div()
-        .id(id)
-        .debug_selector(move || id.to_owned())
-        .flex_none()
-}
-
-/// A track from one edge of the flyout's rows to the other.
-fn wide_track(id: &'static str) -> Stateful<Div> {
-    track(id).mx(theme::s_8()).mt(theme::s_2())
-}
-
 /// Places a heading over the track it names.
 fn over_track(heading: Div) -> AnyElement {
     heading
@@ -1418,17 +1040,6 @@ fn over_track(heading: Div) -> AnyElement {
         .mx(theme::s_8())
         .pt(theme::s_8())
         .into_any_element()
-}
-
-/// A heading of the flyout.
-fn heading(id: &'static str, text: Cow<'static, str>) -> Div {
-    div()
-        .debug_selector(move || id.to_owned())
-        .min_w_0()
-        .truncate()
-        .text_size(theme::fs_12())
-        .text_color(theme::text_muted())
-        .child(text.into_owned())
 }
 
 /// A hairline between the flyout's sections.
@@ -1490,7 +1101,7 @@ mod tests {
     fn the_columns_are_rows_of_two() {
         let choices = sort_choices(&SORT_COLUMNS[..3], false);
         let starts: Vec<usize> = (0..choices.len())
-            .map(|at| row_start(&choices, at))
+            .map(|at| super::super::sort_flyout::row_start(&choices, at))
             .collect();
         assert_eq!(starts, [0, 0, 2, 2, 4, 5, 5, 5, 8, 8, 8]);
     }

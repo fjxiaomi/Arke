@@ -42,7 +42,6 @@ use gpui::{
     KeyBinding, MouseDownEvent, Pixels, SharedString, Window, actions, anchored, canvas, deferred,
     div, point, prelude::*, px, svg,
 };
-use rust_i18n::t;
 
 use super::drop_policy::{Role, Target as DropTarget};
 use super::{
@@ -52,6 +51,7 @@ use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::components::MenuRow;
 use crate::folder_icon::folder_icon;
+use crate::keynav::step_around;
 use crate::shell::Place;
 use crate::text_input::TextInput;
 use crate::theme::{self, UiFont as _};
@@ -375,6 +375,9 @@ struct Dismissed {
 struct Suggest {
     items: Vec<(String, PathBuf)>,
     highlighted: Option<usize>,
+    /// The folder whose whole name is typed. It isn't offered among the items, but Tab goes on
+    /// into it (#2571).
+    exact: Option<PathBuf>,
     /// Last listed folder, so typing doesn't reread on every keystroke. Whole entries are kept
     /// (not just names) so the hidden rules are applied at match time and a "Show hidden items"
     /// toggle while typing takes effect without relisting.
@@ -391,9 +394,15 @@ pub(crate) type SlotWidth = Rc<Cell<Pixels>>;
 impl Suggest {
     /// No suggestions, and no listing in flight is wanted any more.
     fn clear(&mut self) {
+        self.offer_none();
+        self.request = 0;
+    }
+
+    /// Nothing to offer for what is typed now.
+    fn offer_none(&mut self) {
         self.items.clear();
         self.highlighted = None;
-        self.request = 0;
+        self.exact = None;
     }
 
     /// The highlighted suggestion.
@@ -678,20 +687,14 @@ impl Explorer {
             });
         }
         // Network: the shares opened before, by name, as the sidebar's Network lists them.
-        let mut shares: Vec<std::path::PathBuf> = crate::settings::SettingsStore::global(cx)
-            .read(cx)
-            .state
-            .get()
-            .net_places
-            .iter()
-            .filter(|s| !crate::place_names::listed_among(&self.places, s))
-            .cloned()
-            .collect();
-        shares.sort_by_cached_key(|s| arke_core::sort::NameKey::new(&s.to_string_lossy()));
+        let store = crate::settings::SettingsStore::global(cx).read(cx);
+        let shares = crate::place_names::opened_shares(
+            &self.display.place_names,
+            &store.state.get().net_places,
+            &self.places,
+        );
         let mut group = true;
-        for share in shares {
-            let name = crate::place_names::shown_name(&self.display.place_names, &share)
-                .unwrap_or_else(|| crate::place_names::share_label(&share));
+        for (share, name) in shares {
             items.push(PopupItem {
                 icon: Some(Icon::NetDrive),
                 group: std::mem::take(&mut group),
@@ -858,8 +861,7 @@ impl Explorer {
             .then(|| split_input(&base, &expanded))
             .flatten();
         let Some((dir, prefix)) = input else {
-            self.path_bar.suggest.items.clear();
-            self.path_bar.suggest.highlighted = None;
+            self.path_bar.suggest.offer_none();
             cx.notify();
             return;
         };
@@ -867,6 +869,12 @@ impl Explorer {
             Some((listed, folders)) if *listed == dir => {
                 let show_hidden = self.display.show_hidden;
                 let names = folders.iter().map(|e| (&*e.name, e.concealed(show_hidden)));
+                let lower = prefix.to_lowercase();
+                let exact = folders
+                    .iter()
+                    .find(|e| e.name.to_lowercase() == lower)
+                    .map(|e| dir.join(&*e.name));
+                self.path_bar.suggest.exact = exact;
                 self.path_bar.suggest.items = matching(names, &prefix)
                     .into_iter()
                     .map(|n| {
@@ -877,8 +885,7 @@ impl Explorer {
                 self.path_bar.suggest.highlighted = None;
             }
             _ => {
-                self.path_bar.suggest.items.clear();
-                self.path_bar.suggest.highlighted = None;
+                self.path_bar.suggest.offer_none();
                 self.path_bar.suggest.request = next_request();
                 self.list_folders(dir, self.path_bar.suggest.request);
             }
@@ -895,10 +902,15 @@ impl Explorer {
         self.path_bar.suggest.chosen()
     }
 
-    /// Tab: complete the selected suggestion (or the first) and append `\` for the next level.
+    /// Tab: complete the selected suggestion (or the folder whose whole name is typed, or the
+    /// first suggestion) and append `\` for the next level.
     fn complete_suggestion(&mut self, cx: &mut Context<Self>) {
-        let ix = self.path_bar.suggest.highlighted.unwrap_or(0);
-        let Some((_, path)) = self.path_bar.suggest.items.get(ix).cloned() else {
+        let suggest = &self.path_bar.suggest;
+        let Some(path) = suggest
+            .chosen()
+            .or_else(|| suggest.exact.clone())
+            .or_else(|| suggest.items.first().map(|(_, path)| path.clone()))
+        else {
             return;
         };
         let mut text = shown_text(&path);
@@ -930,12 +942,7 @@ impl Explorer {
         if len == 0 {
             return;
         }
-        let next = match (current, forward) {
-            (None, true) => 0,
-            (None, false) => len - 1,
-            (Some(i), true) => (i + 1) % len,
-            (Some(i), false) => (i + len - 1) % len,
-        };
+        let next = step_around(current, len, forward);
         match self.path_bar.popup.as_mut() {
             Some(p) => {
                 p.highlighted = Some(next);
@@ -957,7 +964,8 @@ impl Explorer {
     /// Nothing was typed since the keyboard came to the box (whatever it showed), or no folder
     /// matches what was typed.
     fn nothing_to_complete(&self, cx: &Context<Self>) -> bool {
-        self.path_bar.suggest.items.is_empty()
+        let suggest = &self.path_bar.suggest;
+        (suggest.items.is_empty() && suggest.exact.is_none())
             || self.path_bar.input.read(cx).text() == self.path_bar.entry
     }
 
@@ -1390,10 +1398,10 @@ impl Explorer {
                     .flex_1()
                     .min_w(if compact { path_blank_tight() } else { blank })
                     .h_full()
-                    .tooltip(|_, cx| {
+                    .tooltip(|window, cx| {
                         let tip =
                             crate::commands::with_key(t!("path.edit_tip"), "focus_path_bar", cx);
-                        cx.new(|_| crate::workspace::Tooltip(tip.into())).into()
+                        crate::workspace::Tooltip::view(tip, window, cx)
                     }),
             )
             .when(!compact, |bar| {

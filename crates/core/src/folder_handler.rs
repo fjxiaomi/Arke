@@ -1295,6 +1295,25 @@ mod tests {
         Path::new(EXE)
     }
 
+    /// The installer hands folders back without the program, so it has its own list: every verb
+    /// and place written here is in it.
+    #[test]
+    fn the_installer_hands_back_every_verb() {
+        let script = include_str!("../../../installer/arke.iss");
+        let (_, hands_back) = script.split_once("procedure HandFoldersBack;").unwrap();
+        let (hands_back, _) = hands_back.split_once("\nend;").unwrap();
+        for (verb, _) in FOLDER_VERBS {
+            let key = format!(r"'Software\Classes\Folder\shell\{verb}'");
+            assert!(hands_back.contains(&key), "{verb}");
+        }
+        for clsid in HOME_CLSIDS {
+            let call = format!("HandBackHome('{clsid}');");
+            assert!(hands_back.contains(&call), "{clsid}");
+        }
+        assert!(hands_back.contains(WIN_E_CLSID));
+        assert!(script.contains(STOCK_CLSID), "what HandBackHome looks for");
+    }
+
     /// Problem reports say who handles Win+E and the folder verbs, by exe name only.
     #[test]
     fn describes_who_handles_each_command() {

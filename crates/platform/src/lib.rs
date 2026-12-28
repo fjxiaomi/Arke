@@ -103,4 +103,7 @@ pub enum DriveEvent {
         /// The path it has now.
         to: std::path::PathBuf,
     },
+    /// A folder was deleted (File Explorer, another program): tabs showing it or something under
+    /// it look whether their folder is still there (#2605).
+    FolderGone(std::path::PathBuf),
 }

@@ -7,5 +7,6 @@
 # 61,471,744 and 0.13.2 61,871,104 with one set of marks and menus for every view. 0.14 is
 # 65,238,528 (exe-size-budget says what of); 0.14.1 66,408,448. 0.15 is 73,936,384, and 75,872,256
 # with the welcome page's 12 clips (2.1 MB). From the release commit on, this build has what's new's
-# clips too, of which 0.8 MB aren't also the welcome page's: 76,843,008.
-77200000
+# clips too, of which 0.8 MB aren't also the welcome page's: 76,843,008. 0.15.1 is about 4 MB less:
+# one channel in the program instead of one for each type of message (arke-channel).
+73300000

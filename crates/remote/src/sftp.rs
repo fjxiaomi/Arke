@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use arke_core::remote::RemoteUrl;
 use arke_core::{Entry, EntryKind};
@@ -477,6 +477,27 @@ impl SftpConn {
     /// Creates (or truncates) for writing.
     pub(crate) async fn create(&self, path: &str) -> RemoteResult<russh_sftp::client::fs::File> {
         self.sftp.create(path).await.map_err(sftp_error)
+    }
+
+    /// Dates an item. SFTP's times are whole seconds since 1970 in 32 bits, and the access time
+    /// goes with the other; a time outside that is left alone.
+    pub(crate) async fn set_modified(&self, path: &str, time: SystemTime) -> RemoteResult<()> {
+        let seconds = |time: SystemTime| {
+            let since = time.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+            u32::try_from(since.as_secs()).ok()
+        };
+        let Some(mtime) = seconds(time) else {
+            return Ok(());
+        };
+        let times = russh_sftp::client::fs::Metadata {
+            atime: seconds(SystemTime::now()),
+            mtime: Some(mtime),
+            ..russh_sftp::client::fs::Metadata::default()
+        };
+        self.sftp
+            .set_metadata(path, times)
+            .await
+            .map_err(sftp_error)
     }
 
     /// Up to `len` bytes from the start.

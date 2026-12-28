@@ -378,8 +378,8 @@ fn settings_field_edit_menu_from_the_keyboard(cx: &mut TestAppContext) {
     cx.dispatch_action(crate::workspace::OpenSettings);
     cx.run_until_parked();
     // Appearance, where the accent's hex field is.
-    settings_category(cx, &rust_i18n::t!("settings.appearance"));
-    expand_card(cx, &rust_i18n::t!("settings.custom"));
+    settings_category(cx, &t!("settings.appearance"));
+    expand_card(cx, &t!("settings.custom"));
     let input = read_settings(&ws, cx, |p, _| p.accent_input_for_test()).expect("hex field");
     let hex = text(&input, cx);
     cx.update(|window, cx| {
@@ -671,6 +671,23 @@ fn a_tab_completed_path_can_be_undone(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-z");
     assert_eq!(view.update(cx, |v, cx| v.path_text(cx)), r"C:\p\do");
     assert!(super::path_bar::editing_path(cx));
+}
+
+/// #2565: Shift+Backspace erases like Backspace, as in a Windows edit box (some input methods send
+/// it to replace what was typed).
+#[gpui::test]
+fn shift_backspace_erases_like_backspace(cx: &mut TestAppContext) {
+    let (view, cx) = rename_setup(cx);
+    cx.simulate_keystrokes("ctrl-l");
+    let input = path_input(&view, cx);
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("abcd");
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("shift-backspace");
+    assert_eq!(text(&input, cx), "abc");
+    cx.simulate_keystrokes("shift-left shift-left shift-backspace");
+    assert_eq!(text(&input, cx), "a", "a selection is erased whole");
 }
 
 /// Ctrl with the arrows, Backspace and Delete works by word, as in a Windows edit box; in a path

@@ -41,6 +41,23 @@ pub(crate) use crate::platform::sys::{
 /// `arke.exe --new-window [path]`: a window of its own even in single window mode.
 pub(crate) const NEW_WINDOW_ARG: &str = "--new-window";
 
+/// Before a place that is no folder on the disk (a phone, a server, a place in an archive), in
+/// Arke's own spelling: it is shown as it is. Without it `mtp://…` reads as a folder argument
+/// Arke can't show and goes to File Explorer, which asks for an app to open the link.
+pub(crate) const PLACE_ARG: &str = "--place";
+
+/// What [`open_new_window`] starts Arke with.
+fn new_window_args(path: Option<&Path>) -> Vec<std::ffi::OsString> {
+    let mut args = vec![NEW_WINDOW_ARG.into()];
+    if let Some(path) = path {
+        if arke_core::site::off_disk(path) {
+            args.push(PLACE_ARG.into());
+        }
+        args.push(path.into());
+    }
+    args
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OpenRequest {
     pub(crate) path: Option<PathBuf>,
@@ -320,10 +337,7 @@ pub(crate) fn open_new_window(path: Option<PathBuf>) {
     crate::explorer::spawn_thread("new-window", move || {
         let spawned = crate::paths::own_exe().and_then(|exe| {
             let mut command = std::process::Command::new(exe);
-            command.arg(NEW_WINDOW_ARG);
-            if let Some(path) = &path {
-                command.arg(path);
-            }
+            command.args(new_window_args(path.as_deref()));
             command.spawn()
         });
         match spawned {
@@ -356,6 +370,25 @@ pub(crate) fn take_new_windows() -> Vec<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// "Open in new window" on a phone or server folder: the Arke started for it takes the place
+    /// as it is, not as a link to hand to File Explorer.
+    #[test]
+    fn a_new_window_keeps_a_place_that_is_on_no_disk() {
+        for place in [
+            "mtp://Phone/Internal%20storage/DCIM",
+            "sftp://me@host/home/me",
+            "https://host/dav",
+        ] {
+            let args =
+                crate::cli::parse_args_from(new_window_args(Some(Path::new(place))).into_iter());
+            assert!(args.new_window && args.own_place, "{place}");
+            let shown = arke_core::site::canonical(PathBuf::from(place));
+            assert_eq!(args.path, Some(shown), "{place}");
+        }
+        let folder = new_window_args(Some(Path::new(r"C:\work")));
+        assert!(!crate::cli::parse_args_from(folder.into_iter()).own_place);
+    }
 
     #[test]
     fn protocol_round_trip() {

@@ -13,7 +13,7 @@ use arke_core::NavKind;
 use gpui::{App, Context, Window};
 
 use super::{Pane, Workspace};
-use crate::explorer::Explorer;
+use crate::explorer::{Explorer, Printers};
 use crate::shell::WindowRef;
 
 /// Orders the marks "Open folders in Arke" leaves on the tabs it opens early (#285), across windows:
@@ -48,8 +48,11 @@ impl Workspace {
                     self.active_view()
                         .update(cx, |e, cx| e.select_in_folder(&path, select, cx));
                 } else {
-                    self.active_view()
-                        .update(cx, |e, _| e.select_on_arrival(select));
+                    self.active_view().update(cx, |e, _| {
+                        e.select_on_arrival(select);
+                        // Handed over where the request came in (#2142): once is enough.
+                        e.printers = Printers::Stay;
+                    });
                 }
             }
             Target::RecycleBin => self.open_recycle(true, window, cx),

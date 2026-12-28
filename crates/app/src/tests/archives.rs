@@ -529,16 +529,10 @@ fn folders_open_and_lead_back_out(cx: &mut TestAppContext) {
 
 /// Waits until a tab behind or in front shows `place`.
 fn wait_tab(ws: &Entity<Workspace>, cx: &mut VisualTestContext, what: &str, place: &str) {
-    let deadline = Instant::now() + Duration::from_secs(20);
     let place = Some(PathBuf::from(place));
-    loop {
-        cx.run_until_parked();
-        if ws.update(cx, |ws, cx| tab_paths(ws, cx)).contains(&place) {
-            return;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait(cx, what, |cx| {
+        ws.update(cx, |ws, cx| tab_paths(ws, cx)).contains(&place)
+    });
 }
 
 /// Enter, Open and a path typed go into an archive the system shows as a folder itself, and hand
@@ -632,12 +626,9 @@ fn archives_open_in_tabs_and_the_other_pane(cx: &mut TestAppContext) {
 
     click_drawn(cx, "name:pack.zip");
     cx.dispatch_action(crate::explorer::OpenInSplit);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while ws.update(cx, |ws, _| ws.pane_views().len()) < 2 {
-        assert!(Instant::now() < deadline, "no second pane");
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait(cx, "no second pane", |cx| {
+        ws.update(cx, |ws, _| ws.pane_views().len()) >= 2
+    });
     let panes = ws.update(cx, |ws, _| ws.pane_views());
     let pane = panes.iter().find(|pane| **pane != view).unwrap();
     wait_until(cx, pane, "in the other pane", loaded(ROOTS[0]));
@@ -1240,6 +1231,12 @@ fn an_archive_tells_more_of_its_items(cx: &mut TestAppContext) {
         let shown = columns(cx);
         assert_eq!(shown.ends_with(&Col::OF_ZIP), zip, "{shown:?}");
         assert_eq!(row_text(cx, "a.txt").ends_with("75%"), zip);
+        if zip {
+            // Their numbers are as large as the other details (#2752).
+            let mut line = |cell| cx.debug_bounds(cell).expect("drawn").size.height;
+            let other = line("cell-type");
+            assert_eq!([line("cell-packed"), line("cell-ratio")], [other; 2]);
+        }
 
         // A folder has one with "Calculate folder sizes" on, without a walk.
         let photos = row_text(cx, "photos");

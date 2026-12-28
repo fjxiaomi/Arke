@@ -15,6 +15,8 @@
 //!   drawn, first about what it wasn't silent on.
 //! - They are asked again when the listing changes, when a program tells the shell that an item
 //!   looks different, and when the window is come back to. What was known stays until then.
+//! - Nothing is asked about an item that is online-only, nor shown on it: some programs read a file
+//!   to tell its mark, which downloads it (#2836). `overlay_host.rs` looks once more before it asks.
 //! - Marks for Git and Subversion are not asked for in a working copy, nor shown on one seen from
 //!   the folder it is in: Arke reads those itself (`version_marks.rs`).
 
@@ -27,7 +29,7 @@ use std::time::{Duration, Instant};
 use arke_core::Entry;
 use gpui::{Context, RenderImage, SharedString, Task};
 
-use super::{Explorer, spawn_thread};
+use super::Explorer;
 use crate::shell::{MarkSource, MarksAnswer};
 use crate::theme;
 
@@ -258,12 +260,9 @@ impl Explorer {
 
     fn find_mark_programs(&self, cx: &Context<Self>) {
         let shell = Arc::clone(&self.services.shell);
-        let (tx, rx) = flume::bounded(1);
-        spawn_thread("program-marks-find", move || {
-            let _ = tx.send(shell.mark_sources());
-        });
+        let sources = crate::ask::on_thread("program-marks-find", move || shell.mark_sources());
         cx.spawn(async move |this, cx| {
-            let Ok(sources) = rx.recv_async().await else {
+            let Some(sources) = sources.await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
@@ -278,18 +277,17 @@ impl Explorer {
     /// Hears what programs tell the shell of the items in `dir`.
     fn follow_marks(&self, dir: PathBuf, cx: &Context<Self>) {
         let shell = Arc::clone(&self.services.shell);
-        let (tx, rx) = flume::bounded(1);
         let (notice_tx, notice_rx) = flume::bounded(1);
         let asked = dir.clone();
-        spawn_thread("program-marks-follow", move || {
+        let followed = crate::ask::on_thread("program-marks-follow", move || {
             let heard = Box::new(move || {
                 // One waiting to be heard says as much as ten.
                 let _ = notice_tx.try_send(());
             });
-            let _ = tx.send(shell.follow_marks(&asked, heard));
+            shell.follow_marks(&asked, heard)
         });
         cx.spawn(async move |this, cx| {
-            let Ok(Some(notices)) = rx.recv_async().await else {
+            let Some(Some(notices)) = followed.await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
@@ -366,6 +364,7 @@ impl Explorer {
         let end = range.end.min(entries.len());
         let shown = entries.get(range.start.min(end)..end).unwrap_or_default();
         let mut any = false;
+        let mut lost = false;
         // The first part of this frame: what an earlier one drew may be off screen now.
         let first = !self.program_marks.due;
         for program in self.program_marks.programs.iter_mut().flatten() {
@@ -376,6 +375,12 @@ impl Explorer {
                 continue;
             }
             for entry in shown {
+                if entry.is_cloud_placeholder() {
+                    // Its mark is asked for anew once it is back on this PC.
+                    let mark = program.marks.remove(&entry.name);
+                    lost |= mark.is_some_and(|(_, picture)| picture.is_some());
+                    continue;
+                }
                 if program.source.versions && self.version_marks.marks(&entry.name) {
                     continue;
                 }
@@ -390,6 +395,11 @@ impl Explorer {
                 }
             }
             any |= !program.next.is_empty();
+        }
+        if lost {
+            self.program_marks.revision += 1;
+            let this = cx.entity();
+            cx.defer(move |cx| this.update(cx, |_, cx| cx.notify()));
         }
         // A frame draws the list in parts (its first row alone, to measure it): asked at its end.
         if any && !std::mem::replace(&mut self.program_marks.due, true) {
@@ -422,17 +432,15 @@ impl Explorer {
                 names: program.out.clone(),
             };
             let shell = Arc::clone(&self.services.shell);
-            let (tx, rx) = flume::bounded(1);
             let folder = dir.clone();
-            spawn_thread("program-marks", move || {
+            let timed = crate::ask::on_thread("program-marks", move || {
                 let started = Instant::now();
                 let answer = shell.marks_from(at, &folder, &items, px);
-                let _ = tx.send((answer, started.elapsed()));
+                (answer, started.elapsed())
             });
             cx.spawn(async move |this, cx| {
                 // Without an answer the thread failed, which says nothing about the program.
-                let (answer, took) = rx
-                    .recv_async()
+                let (answer, took) = timed
                     .await
                     .unwrap_or((MarksAnswer::Waiting(ASK_GAP), Duration::ZERO));
                 let _ = this.update(cx, |this, cx| {

@@ -30,7 +30,8 @@
 ; first, with the windows of the programs in Arke's menu helper (#1739). A running program can be
 ; renamed, and goes on with the file it started from.
 ; When an update fails, the old version is there or goes back, and is started again. If no arke.exe
-; can be had at all, folders are handed back to File Explorer. Setup's log is kept as
+; can be had at all (something refuses the name, #3043), folders are handed back to File Explorer and
+; the old version runs as arke.exe.kept until it can take its name back. Setup's log is kept as
 ; setup-failed.log beside Arke's own log, and the download's signature is renamed to .failed: no
 ; Arke runs a download without its signature, and one that knows the mark doesn't put that version
 ; in by itself again (crates/app/src/update.rs, `failed_setups`).
@@ -435,19 +436,42 @@ begin
     WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
 end;
 
-{ Renames a file, trying for up to 10 s: security software may have it open for a moment. }
+{ What RenameFile does, which doesn't say why it failed. }
+function MoveFile(From, Target: String): Integer;
+external 'MoveFileW@kernel32.dll stdcall setuponly';
+
+{ Renames a file, trying for up to 10 s: security software may have it open for a moment. The log
+  says what Windows answered the last time it refused (#3043). }
 function RenamePatiently(From, Target: String): Boolean;
 var
   I: Integer;
+  Error: Cardinal;
 begin
+  Error := 0;
   for I := 1 to 20 do
   begin
-    Result := RenameFile(From, Target);
+    Result := MoveFile(From, Target) <> 0;
     if Result then
       Break;
+    Error := DLLGetLastError;
     Sleep(500);
   end;
   Log(Format('%s to %s: %d', [ExtractFileName(From), ExtractFileName(Target), Ord(Result)]));
+  if Error <> 0 then
+    Log(Format('  refused with error %d, %s', [Error, SysErrorMessage(Error)]));
+end;
+
+{ Gives `From` the name arke.exe, which is free. What keeps a file from being renamed may still let
+  it be read: then a copy gets the name. }
+function BecomeExe(From: String): Boolean;
+begin
+  Result := RenamePatiently(From, Exe);
+  if Result then
+    Exit;
+  Result := FileCopy(From, Exe, True);
+  Log(Format('%s copied to arke.exe: %d', [ExtractFileName(From), Ord(Result)]));
+  if Result then
+    DeleteFile(From);
 end;
 
 { Frees the name arke.exe.kept. What an update before left there is deleted, or moved aside while
@@ -469,23 +493,59 @@ end;
 { Puts the old program file back when there is none. Returns whether there is one now. }
 function PutOldBack: Boolean;
 begin
-  Result := FileExists(Exe) or (FileExists(Kept) and RenamePatiently(Kept, Exe));
+  Result := FileExists(Exe) or (FileExists(Kept) and BecomeExe(Kept));
 end;
 
 { Deletes `Key`\command when it starts this program file, and the keys above it once they are
   empty (an empty one hides Windows' own), up to but not including `Top`. }
-procedure HandBack(Key, Top: String);
+function HandBack(Key, Top: String): Boolean;
 var
   Command: String;
 begin
+  Result := False;
   if not RegQueryStringValue(HKCU, Key + '\command', '', Command) then
     Exit;
   if Pos(Lowercase('"' + Exe + '"'), Lowercase(Command)) <> 1 then
     Exit;
+  Result := True;
   RegDeleteKeyIncludingSubkeys(HKCU, Key + '\command');
   while (CompareText(Key, Top) <> 0) and RegDeleteKeyIfEmpty(HKCU, Key) do
     Key := ExtractFileDir(Key);
   Log('Handed back to File Explorer: ' + Key);
+end;
+
+{ Removes the copy of Windows' "Open in new window" that Arke gives a place Win+E opens
+  (home_specs in crates/core/src/folder_handler.rs), when it is still exactly that. Anything else
+  in the key leaves all of it: it runs File Explorer as it is, and a key with no command would not
+  (#2539). }
+procedure HandBackHome(Clsid: String);
+var
+  Key, Text: String;
+  Flags: Cardinal;
+  Values, Keys: TArrayOfString;
+begin
+  Key := 'Software\Classes\CLSID\' + Clsid + '\shell\opennewwindow';
+  if not RegGetValueNames(HKCU, Key, Values) or (GetArrayLength(Values) <> 3) then
+    Exit;
+  if not RegGetSubkeyNames(HKCU, Key, Keys) or (GetArrayLength(Keys) <> 1) then
+    Exit;
+  if not RegQueryDWordValue(HKCU, Key, 'LaunchExplorerFlags', Flags) or (Flags <> 1) then
+    Exit;
+  if not RegQueryStringValue(HKCU, Key, 'OnlyInBrowserWindow', Text) or (Text <> '') then
+    Exit;
+  if not RegQueryStringValue(HKCU, Key, 'MultiSelectModel', Text) or (Text <> 'Document') then
+    Exit;
+  if not RegGetValueNames(HKCU, Key + '\command', Values) or (GetArrayLength(Values) <> 1) then
+    Exit;
+  if not RegGetSubkeyNames(HKCU, Key + '\command', Keys) or (GetArrayLength(Keys) <> 0) then
+    Exit;
+  if not RegQueryStringValue(HKCU, Key + '\command', 'DelegateExecute', Text)
+    or (CompareText(Text, '{11dbb47c-a525-400b-9e80-a54615a090c0}') <> 0) then
+    Exit;
+  RegDeleteKeyIncludingSubkeys(HKCU, Key);
+  repeat
+    Key := ExtractFileDir(Key);
+  until (CompareText(Key, 'Software\Classes\CLSID') = 0) or not RegDeleteKeyIfEmpty(HKCU, Key);
 end;
 
 { No Arke is left to open folders with: File Explorer opens them again, and Win+E. What
@@ -493,11 +553,21 @@ end;
   (crates/core/src/folder_handler.rs). The setting and Arke's own record of what was there before
   stay, so an Arke installed later takes folders over again. }
 procedure HandFoldersBack;
+var
+  Opened, NewWindow: Boolean;
 begin
-  HandBack('Software\Classes\Folder\shell\open', 'Software\Classes\Folder');
+  Opened := HandBack('Software\Classes\Folder\shell\open', 'Software\Classes\Folder');
   HandBack('Software\Classes\Folder\shell\explore', 'Software\Classes\Folder');
+  NewWindow := HandBack('Software\Classes\Folder\shell\opennewwindow', 'Software\Classes\Folder');
   HandBack('Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow',
     'Software\Classes\CLSID');
+  { These name no program: only beside verbs that were this install's, as another install may
+    still want them. }
+  if not (Opened or NewWindow) then
+    Exit;
+  HandBackHome('{679f85cb-0220-4080-b29b-5540cc05aab6}');
+  HandBackHome('{f874310e-b6b7-47dc-bc84-b9e6b38f5903}');
+  HandBackHome('{20D04FE0-3AEA-1069-A2D8-08002B30309D}');
 end;
 
 { Ask a running Arke to quit. Nothing happens when none is running. }
@@ -515,7 +585,10 @@ begin
   begin
     { Returns once Arke is gone (up to 10 s). What still runs keeps the old file. }
     Exec(Exe, '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code);
-  end;
+  end
+  else if FileExists(Kept) then
+    { The last update left Arke running under this name (AfterFailure). }
+    Exec(Kept, '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code);
 end;
 
 { The new program file is there as arke.exe.new (before [Run]): it takes the place of the old one if
@@ -531,11 +604,11 @@ begin
     or not FileExists(Exe) and not FileExists(Kept) then
   begin
     if not FileExists(Exe) then
-      Installed := RenamePatiently(New, Exe)
+      Installed := BecomeExe(New)
     else
     begin
       FreeKept;
-      Installed := RenamePatiently(Exe, Kept) and RenamePatiently(New, Exe);
+      Installed := RenamePatiently(Exe, Kept) and BecomeExe(New);
     end;
   end
   else
@@ -554,7 +627,11 @@ procedure AfterFailure(Back: Boolean);
 var
   Code: Integer;
   Source, Arguments: String;
+  KeptRuns: Boolean;
 begin
+  { The old version has no name to be started by, but is there: it is started as it is, and takes
+    its name back once it can (`take_name_back` in Arke). }
+  KeptRuns := not Back and FileExists(Kept);
   { Arke would find the download again and put it in by itself, over and over. The file itself is
     in use while Setup runs. }
   Source := ExpandConstant('{srcexe}');
@@ -564,18 +641,24 @@ begin
     RenameFile(Source + '.minisig', Source + '.failed');
   end;
   { Windows' list of apps got the new version's number when the files went in. }
-  if Back and (KeptVersion <> '') then
+  if (Back or KeptRuns) and (KeptVersion <> '') then
     RegWriteStringValue(HKA, UninstallKey, 'DisplayVersion', KeptVersion);
   if not Back then
-    HandFoldersBack
-  else if not StartedByRun and WizardSilent and HasParam('/LAUNCH') then
+    HandFoldersBack;
+  if KeptRuns or (not StartedByRun and Back and WizardSilent and HasParam('/LAUNCH')) then
   begin
     Arguments := '--after-update 0';
     if HasParam('/BACKGROUND') then
       Arguments := '--from-setup --background';
-    ExecAsOriginalUser(Exe, Arguments, '', SW_SHOWNORMAL, ewNoWait, Code);
+    if KeptRuns then
+    begin
+      if not ExecAsOriginalUser(Kept, Arguments, '', SW_SHOWNORMAL, ewNoWait, Code) then
+        Log(Format('arke.exe.kept does not start: %d', [Code]));
+    end
+    else
+      ExecAsOriginalUser(Exe, Arguments, '', SW_SHOWNORMAL, ewNoWait, Code);
   end;
-  Log(Format('Arke was not installed. The version from before is there: %d', [Ord(Back)]));
+  Log(Format('Arke was not installed. The version from before is there: %d, as arke.exe.kept: %d', [Ord(Back), Ord(KeptRuns)]));
   if DirExists(ExpandConstant('{localappdata}\Arke')) then
     FileCopy(ExpandConstant('{log}'), ExpandConstant('{localappdata}\Arke\setup-failed.log'), False);
 end;

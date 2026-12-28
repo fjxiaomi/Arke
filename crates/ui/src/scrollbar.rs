@@ -12,6 +12,8 @@
 //! registers mouse events during paint, the usual approach for custom GPUI elements. Not drawn when
 //! content fits one page.
 //!
+//! Over its track the pointer is the arrow, whatever the list or text under it asks for (#2693).
+//!
 //! With the window maximized, a vertical bar beside the window's right edge takes the pointer up
 //! to the screen's edge (#1141).
 
@@ -22,9 +24,10 @@ use std::time::Instant;
 
 use arke_core::tags::TagColor;
 use gpui::{
-    Along as _, Axis, Bounds, DispatchPhase, Div, Hsla, InteractiveElement as _, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels,
-    ScrollEvent, ScrollHandle, Stateful, Styled, canvas, div, point, px,
+    Along as _, Axis, Bounds, CursorStyle, DispatchPhase, Div, Hitbox, HitboxBehavior, Hsla,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement as _, Pixels, ScrollEvent, ScrollHandle, Stateful, Styled, canvas,
+    div, point, px,
 };
 
 use crate::theme;
@@ -159,7 +162,7 @@ fn scroll_to(
 
 /// Scrollbar overlaid on the right of a list. Place it in a `relative()` container after the list;
 /// its edge can be moved (`right`) to sit in a gutter beside the rows.
-pub fn scrollbar(handle: ScrollHandle, drag: ScrollbarDrag) -> gpui::Canvas<Bounds<Pixels>> {
+pub fn scrollbar(handle: ScrollHandle, drag: ScrollbarDrag) -> gpui::Canvas<Hitbox> {
     bar(handle, drag, Axis::Vertical)
         .absolute()
         .top_0()
@@ -324,24 +327,34 @@ fn widened(bounds: Bounds<Pixels>, reach: Pixels) -> Bounds<Pixels> {
     )
 }
 
-fn bar(handle: ScrollHandle, drag: ScrollbarDrag, axis: Axis) -> gpui::Canvas<Bounds<Pixels>> {
+fn bar(handle: ScrollHandle, drag: ScrollbarDrag, axis: Axis) -> gpui::Canvas<Hitbox> {
     canvas(
-        |bounds, _, _| bounds,
-        move |_, track: Bounds<Pixels>, window, _| {
-            let Some((start, length, max)) = thumb(track, &handle, axis) else {
-                drag.drag.set(None);
-                return;
-            };
-            // Where the pointer takes the bar: the track, and maximized up to the screen's edge.
+        // Where the pointer takes the bar: the track, and maximized up to the screen's edge.
+        move |track, window, _| {
             let reach = reach_edge(
                 track,
                 axis,
                 window.is_maximized(),
                 window.viewport_size().width,
             );
-            let hot = widened(track, reach);
+            window.insert_hitbox(widened(track, reach), HitboxBehavior::Normal)
+        },
+        move |track, hitbox: Hitbox, window, _| {
+            let Some((start, length, max)) = thumb(track, &handle, axis) else {
+                drag.drag.set(None);
+                return;
+            };
+            let hot = hitbox.bounds;
+            let reach = hot.size.width - track.size.width;
             let mouse = window.mouse_position();
-            let active = drag.drag.get().is_some() || hot.contains(&mouse);
+            let dragging = drag.drag.get().is_some();
+            let active = dragging || hot.contains(&mouse);
+            // The bar is over what it scrolls, whose cursor (a text's I-beam) isn't for it; a
+            // drag of the thumb keeps the arrow wherever the pointer goes.
+            window.set_cursor_style(CursorStyle::Arrow, &hitbox);
+            if dragging {
+                window.set_window_cursor_style(CursorStyle::Arrow);
+            }
             let (grow, moving) = drag.step(active);
             if moving {
                 window.request_animation_frame();

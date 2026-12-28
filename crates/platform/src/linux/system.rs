@@ -985,7 +985,7 @@ fn encoding_of(charset: &str) -> Option<&'static encoding_rs::Encoding> {
 }
 
 /// The encoding the user's locale uses, when it isn't UTF-8.
-fn locale_encoding() -> Option<&'static encoding_rs::Encoding> {
+pub fn locale_encoding() -> Option<&'static encoding_rs::Encoding> {
     static ENCODING: OnceLock<Option<&'static encoding_rs::Encoding>> = OnceLock::new();
     *ENCODING.get_or_init(|| {
         let var = |name: &str| std::env::var(name).ok();

@@ -730,8 +730,8 @@ fn files_are_added_under_the_same_protection() {
         modified: None,
     }];
     for lock in [
-        Lock::ZipCrypto("secret"),
-        Lock::Aes(zip::AesMode::Aes256, "secret"),
+        Lock::ZipCrypto(b"secret".to_vec()),
+        Lock::Aes(zip::AesMode::Aes256, b"secret".to_vec()),
     ] {
         let mut adding = Adding::new(0, &compress);
         adding.lock = Some(lock);

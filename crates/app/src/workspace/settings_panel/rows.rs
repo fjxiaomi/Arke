@@ -12,14 +12,13 @@ use std::rc::Rc;
 
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, ClickEvent, Context, Entity, SharedString,
-    UniformListScrollHandle, WeakEntity, Window, anchored, canvas, deferred, div, point,
-    prelude::*, px, svg, uniform_list,
+    UniformListScrollHandle, WeakEntity, Window, canvas, div, prelude::*, px, svg, uniform_list,
 };
-use rust_i18n::t;
 
 use super::{SettingsPanel, reset, search};
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
+use crate::components::click_away;
 pub(super) use crate::components::dropdown::{max_h as dropdown_max_h, min_w as dropdown_min_w};
 use crate::keynav::KeyStop as _;
 use crate::settings::{Settings, SettingsStore};
@@ -138,27 +137,22 @@ pub(super) fn sub_row_from(
     desc: Option<Cow<'static, str>>,
     control: AnyElement,
 ) -> AnyElement {
-    let a11y = crate::a11y::active();
     let title = SharedString::from(title.into_owned());
     let spoken = desc.as_ref().map(|d| SharedString::from(d.to_string()));
     let lit = search::note(&title, spoken.as_deref());
     let reset = reset::take_reset(false);
     let row = div()
-        .relative()
         .pl(left)
         .pr(theme::s_16())
         .pb(theme::s_12())
         .flex()
         .items_center()
-        .gap(theme::s_16())
-        .children(row_words(&title, spoken.as_deref()))
-        .when(a11y, |d| {
-            d.child(crate::a11y::described_scope(title.clone(), spoken))
-        })
-        .child(text_column(title, desc.map(plain_desc)))
-        .children(reset)
-        .child(row_control(control))
-        .when(a11y, |d| d.child(crate::a11y::end_label_scope()));
+        .gap(theme::s_16());
+    let row = read_row(row, &title, spoken, |row| {
+        row.child(text_column(title.clone(), desc.map(plain_desc)))
+            .children(reset)
+            .child(row_control(control))
+    });
     search::light(row, lit)
 }
 
@@ -267,7 +261,7 @@ pub(in crate::workspace) fn row(
 }
 
 /// [`row`] with the second line as text too, which screen readers read with the control and with
-/// the title ([`row_words`]).
+/// the title ([`read_row`]).
 pub(super) fn row_with(
     icon: Icon,
     title: SharedString,
@@ -275,27 +269,21 @@ pub(super) fn row_with(
     spoken: Option<SharedString>,
     control: AnyElement,
 ) -> AnyElement {
-    // The switch or dropdown on the right is named after the row for screen readers.
-    let a11y = crate::a11y::active();
     let lit = search::note(&title, spoken.as_deref());
     let reset = reset::take_reset(false);
     let row = div()
-        .relative()
         .min_h(card_min_h())
         .px(theme::s_16())
         .py(theme::s_12())
         .flex()
         .items_center()
-        .gap(theme::s_16())
-        .children(row_words(&title, spoken.as_deref()))
-        .when(a11y, |d| {
-            d.child(crate::a11y::described_scope(title.clone(), spoken))
-        })
-        .child(row_icon(icon, theme::text_muted()))
-        .child(text_column(title, desc))
-        .children(reset)
-        .child(row_control(control))
-        .when(a11y, |d| d.child(crate::a11y::end_label_scope()));
+        .gap(theme::s_16());
+    let row = read_row(row, &title, spoken, |row| {
+        row.child(row_icon(icon, theme::text_muted()))
+            .child(text_column(title.clone(), desc))
+            .children(reset)
+            .child(row_control(control))
+    });
     search::light(row, lit)
 }
 
@@ -378,8 +366,11 @@ pub(in crate::workspace) fn row_text(title: SharedString, desc: Option<AnyElemen
     text_column_of(name, readable(title), desc)
 }
 
-/// [`row_text`] in a row whose words are read from all over it ([`row_words`]).
-fn text_column(title: SharedString, desc: Option<AnyElement>) -> gpui::Div {
+/// [`row_text`] in a row whose words are read from all over it ([`read_row`]).
+pub(in crate::workspace) fn text_column(
+    title: SharedString,
+    desc: Option<AnyElement>,
+) -> gpui::Div {
     text_column_of(title.clone(), title.into_any_element(), desc)
 }
 
@@ -426,7 +417,7 @@ pub(in crate::workspace) fn row_desc(text: Cow<'static, str>) -> AnyElement {
     desc_line(readable(text.into_owned()))
 }
 
-/// [`row_desc`] in a row whose words are read from all over it ([`row_words`]).
+/// [`row_desc`] in a row whose words are read from all over it ([`read_row`]).
 fn plain_desc(text: Cow<'static, str>) -> AnyElement {
     desc_line(SharedString::from(text.into_owned()).into_any_element())
 }
@@ -469,37 +460,24 @@ fn next_text_id() -> Option<SharedString> {
 /// is read. For what a control's name doesn't say: a heading in an open card, a state, a note.
 /// Only in rows drawn through the registry ([`next_text_id`]); elsewhere the text is drawn as it
 /// is.
-pub(super) fn readable(text: impl Into<SharedString>) -> AnyElement {
+pub(in crate::workspace) fn readable(text: impl Into<SharedString>) -> AnyElement {
     let text = text.into();
-    let Some(id) = next_text_id() else {
-        return text.into_any_element();
-    };
-    let spoken = text.clone();
-    div()
-        .id(id)
-        // Value only: a name would be the control's name twice (the switch, the dropdown).
-        .a11y_text_only(move || spoken.to_string())
-        .child(text)
-        .into_any_element()
+    match next_text_id() {
+        Some(id) => crate::a11y::readable(id, text),
+        None => text.into_any_element(),
+    }
 }
 
-/// A row's title and second line as one text a screen reader reaches, as large as the row and
-/// under everything else in it: read with the pointer anywhere on the row but on its control, and
-/// moving by text (#2190). The control is named after the same title (`a11y::label_scope`).
-fn row_words(title: &str, desc: Option<&str>) -> Option<AnyElement> {
-    let id = next_text_id()?;
-    let spoken = match desc {
-        Some(desc) => format!("{title}\n{desc}"),
-        None => title.to_owned(),
-    };
-    Some(
-        div()
-            .id(id)
-            .absolute()
-            .inset_0()
-            .a11y_text_only(move || spoken)
-            .into_any_element(),
-    )
+/// A settings row holding what `fill` puts in it, read as one whole (`a11y::read_row`): its title
+/// and second line anywhere on it, its control named after them. Its title is drawn with
+/// [`text_column`].
+pub(in crate::workspace) fn read_row(
+    row: gpui::Div,
+    title: &SharedString,
+    desc: Option<SharedString>,
+    fill: impl FnOnce(gpui::Div) -> gpui::Div,
+) -> gpui::Div {
+    crate::a11y::read_row(row, next_text_id(), title, desc, fill)
 }
 
 /// Dropdown for picking one of a few options. The button shows the current value; the list checks the selected one.
@@ -825,19 +803,9 @@ pub(super) fn scrim(
     viewport: gpui::Size<gpui::Pixels>,
     view: WeakEntity<SettingsPanel>,
 ) -> AnyElement {
-    deferred(
-        anchored().position(point(px(0.), px(0.))).child(
-            div()
-                .id((id, usize::MAX))
-                .w(viewport.width)
-                .h(viewport.height)
-                .occlude()
-                .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
-                    cx.stop_propagation();
-                    set_dropdown(&view, None, cx);
-                }),
-        ),
-    )
+    click_away((id, usize::MAX), viewport, move |_, _, cx| {
+        set_dropdown(&view, None, cx);
+    })
     .with_priority(1)
     .into_any_element()
 }
@@ -873,6 +841,12 @@ pub(in crate::workspace) fn expander_spoken(
     let lit = search::note(&title, Some(&*desc));
     // The header is the control: after a reset the keyboard goes back to it.
     let reset = reset::take_reset(true);
+    let said = match spoken {
+        Some(value) => format!("{value}. {desc}"),
+        None => desc.to_string(),
+    };
+    // Read from all over the header, as every row's words.
+    let words = next_text_id().map(|id| crate::a11y::row_words(id, &title, Some(&said)));
     let card = div()
         .flex()
         .flex_col()
@@ -881,17 +855,12 @@ pub(in crate::workspace) fn expander_spoken(
                 .id(id)
                 .debug_selector(move || id.to_owned())
                 .a11y_lazy(gpui::Role::Button, || title.to_string())
-                .a11y_node({
-                    let desc = match spoken {
-                        Some(value) => format!("{value}. {desc}"),
-                        None => desc.to_string(),
-                    };
-                    move |node| node.set_description(desc)
-                })
+                .a11y_node(move |node| node.set_description(said))
                 .a11y_open_close(open, cx.entity().downgrade(), move |this, _, cx| {
                     this.toggle_card(id, cx);
                 })
                 .key_stop()
+                .relative()
                 .min_h(card_min_h())
                 .px(theme::s_16())
                 .py(theme::s_12())
@@ -900,8 +869,9 @@ pub(in crate::workspace) fn expander_spoken(
                 .gap(theme::s_16())
                 .cursor_pointer()
                 .hover(|s| s.bg(theme::wash()))
+                .children(words)
                 .child(row_icon(icon, theme::text_muted()))
-                .child(row_text(title, Some(row_desc(desc))))
+                .child(text_column(title, Some(plain_desc(desc))))
                 .children(reset)
                 .child(row_control(summary))
                 .child(

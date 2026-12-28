@@ -22,7 +22,6 @@
 //! bars (`Settings::nav_place`): in the title bar it would take the tabs' room.
 
 use gpui::{AnyElement, App, ClickEvent, Context, Window, div, prelude::*};
-use rust_i18n::t;
 
 use super::sidebar::SidebarAction;
 use super::{DraggedTab, Workspace, drag_area, tabstrip};
@@ -52,11 +51,19 @@ impl Workspace {
         }
     }
 
-    /// The window buttons at the end of a page's own title row; none with the tabs in the title
-    /// bar, whose row has them.
-    pub(super) fn page_caption(window: &Window, cx: &App) -> Option<AnyElement> {
-        (!Self::tabs_in_title(cx))
-            .then(|| crate::explorer::caption_buttons(window).into_any_element())
+    /// The end of a page's own title row: the operations button while there are jobs, as a
+    /// folder tab's title row has it (#2821), and the window buttons; none with the tabs in the
+    /// title bar, whose row has them.
+    pub(super) fn page_caption(&self, window: &Window, cx: &mut App) -> Vec<AnyElement> {
+        if Self::tabs_in_title(cx) {
+            return Vec::new();
+        }
+        let ops = self
+            .active_view()
+            .clone()
+            .update(cx, |e, cx| e.render_title_ops(window, cx));
+        let buttons = crate::explorer::caption_buttons(window).into_any_element();
+        ops.into_iter().chain([buttons]).collect()
     }
 
     /// The start of a page's own title row (tabs on top in a row of their own): the mark and

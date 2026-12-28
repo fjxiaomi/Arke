@@ -98,6 +98,14 @@ impl FakeItem {
         }
     }
 
+    /// A file whose size isn't described.
+    pub fn of_unknown_size(name: &str, bytes: &[u8]) -> Self {
+        Self {
+            size: None,
+            ..Self::memory(name, bytes)
+        }
+    }
+
     pub fn folder(name: &str) -> Self {
         Self {
             name: name.into(),
@@ -308,6 +316,13 @@ impl FakeSource {
         source.on_disk = Some(file);
         source.denies = true;
         source
+    }
+
+    /// Answers only the thread this is called on, saying any may call it.
+    #[must_use]
+    pub fn bound_here(mut self) -> Self {
+        self.bound = Some(std::thread::current().id());
+        self
     }
 
     /// Like a browser handing over what a web page drags out (a mail's attachment): `file` is

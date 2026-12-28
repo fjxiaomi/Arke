@@ -90,6 +90,12 @@ pub(crate) fn search_service_user() -> Option<String> {
     None
 }
 
+/// The encoding of the system's language: not read here.
+#[cfg(not(target_os = "linux"))] // Ported: `arke_platform::linux::system`.
+pub(crate) const fn ansi_encoding() -> Option<&'static arke_remote::Encoding> {
+    None
+}
+
 /// Where remembered passwords go: nowhere here, nothing is remembered.
 pub(crate) use arke_remote::creds::NoSecrets as SystemSecrets;
 
@@ -564,6 +570,17 @@ pub(crate) fn drop_allows(_effect: DropEffect) -> bool {
 
 /// Shows what a drop where the cursor is would do: the cursor is the system's here.
 pub(crate) fn show_drop_effect(_effect: Option<DropEffect>) {}
+
+/// Says whether a drop where the cursor is can start before its files are there: they always are
+/// here.
+pub(crate) fn let_drop_wait(_may: bool) {}
+
+/// The files of the drop being handled, asked for in the background: they are there already.
+pub(crate) fn files_after_drop<T>(
+    _hold: impl FnOnce(Vec<PathBuf>) -> T + Send + 'static,
+) -> Option<flume::Receiver<T>> {
+    None
+}
 
 /// Whether the drag from another program is made with the right button: not told here.
 pub(crate) fn dropped_with_right_button() -> bool {

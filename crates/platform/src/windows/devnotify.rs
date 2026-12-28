@@ -17,8 +17,9 @@
 //! (`crates/app/src/drive_check.rs`, #1782).
 //!
 //! The same window is registered for the shell's folder rename notices (`SHCNE_RENAMEFOLDER`), so
-//! a tab can follow its folder, or one above it, to the new name (#690). Nothing is
-//! delivered for ordinary file changes, and nothing is polled.
+//! a tab can follow its folder, or one above it, to the new name (#690), and for those of deleted
+//! folders (`SHCNE_RMDIR`), so a tab in one leaves it (#2605). Nothing is delivered for ordinary
+//! file changes, and nothing is polled.
 //!
 //! The shell's media notice (`SHCNE_MEDIAINSERTED`) comes the same way: a BitLocker stick that is
 //! plugged in arrives locked, and unlocking it (by itself, with auto-unlock on) sends no device
@@ -56,7 +57,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     SHCNE_ASSOCCHANGED, SHCNE_DRIVEADD, SHCNE_DRIVEREMOVED, SHCNE_MEDIAINSERTED,
-    SHCNE_RENAMEFOLDER, SHCNE_UPDATEIMAGE, SHCNRF_NewDelivery, SHCNRF_ShellLevel,
+    SHCNE_RENAMEFOLDER, SHCNE_RMDIR, SHCNE_UPDATEIMAGE, SHCNRF_NewDelivery, SHCNRF_ShellLevel,
     SHChangeNotification_Lock, SHChangeNotification_Unlock, SHChangeNotifyEntry,
     SHChangeNotifyRegister, SHGetPathFromIDListW,
 };
@@ -457,6 +458,28 @@ fn path_of(pidl: *const ITEMIDLIST) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsString::from_wide(&buf[..len])))
 }
 
+/// Whether `folder` is one of the user's network locations, which are listed with the drives: taken
+/// away or renamed in File Explorer, the lists are read again (#3074).
+fn is_network_location(folder: &Path) -> bool {
+    let kept_in = super::network_locations_folder();
+    folder
+        .parent()
+        .is_some_and(|parent| kept_in.is_some_and(|kept_in| arke_core::path::same(parent, kept_in)))
+}
+
+/// What a rename notice means: a folder that went into a drive's Recycle Bin was deleted, and no
+/// tab should follow it there.
+fn moved(from: PathBuf, to: PathBuf) -> DriveEvent {
+    let in_bin = to
+        .components()
+        .any(|part| part.as_os_str().eq_ignore_ascii_case("$Recycle.Bin"));
+    if in_bin {
+        DriveEvent::FolderGone(from)
+    } else {
+        DriveEvent::Renamed { from, to }
+    }
+}
+
 /// A drive can be read now that its media came or was unlocked: its removal notices are asked for,
 /// which a locked drive refused when it arrived, and the drive list is read again.
 fn on_media_inserted(drive: &Path) {
@@ -516,6 +539,14 @@ fn on_shell_notice(wparam: WPARAM, lparam: LPARAM) {
         if let Some(drive) = path_of(unsafe { *pidls }) {
             on_media_inserted(&drive);
         }
+    } else if !pidls.is_null() && event.cast_unsigned() == SHCNE_RMDIR.0 {
+        // SAFETY: as above; for this one the first is the folder that was deleted.
+        if let Some(folder) = path_of(unsafe { *pidls }) {
+            if is_network_location(&folder) {
+                tell(DriveEvent::MayHaveChanged);
+            }
+            tell(DriveEvent::FolderGone(folder));
+        }
     } else if !pidls.is_null() {
         // SAFETY: a rename notice carries two lists, the old item and the new one, valid while
         // the notice is locked.
@@ -526,7 +557,10 @@ fn on_shell_notice(wparam: WPARAM, lparam: LPARAM) {
         let new = unsafe { *second };
         let (from, to) = (path_of(old), path_of(new));
         if let (Some(from), Some(to)) = (from, to) {
-            tell(DriveEvent::Renamed { from, to });
+            if is_network_location(&from) || is_network_location(&to) {
+                tell(DriveEvent::MayHaveChanged);
+            }
+            tell(moved(from, to));
         }
     }
     // SAFETY: the lock taken above.
@@ -677,8 +711,8 @@ fn run(events: flume::Sender<DriveEvent>) -> windows::core::Result<()> {
         log::info!("portable devices: no plug-in notices: {err}");
     }
     WATCHER.set(Some(watcher));
-    // Folder renames, drives, media and icons anywhere (a null list is the desktop, so everything
-    // under it).
+    // Folders renamed or deleted, drives, media and icons anywhere (a null list is the desktop, so
+    // everything under it).
     let everywhere = SHChangeNotifyEntry {
         pidl: std::ptr::null_mut(),
         fRecursive: true.into(),
@@ -690,6 +724,7 @@ fn run(events: flume::Sender<DriveEvent>) -> windows::core::Result<()> {
             hwnd,
             SHCNRF_ShellLevel | SHCNRF_NewDelivery,
             (SHCNE_RENAMEFOLDER.0
+                | SHCNE_RMDIR.0
                 | SHCNE_MEDIAINSERTED.0
                 | SHCNE_DRIVEADD.0
                 | SHCNE_DRIVEREMOVED.0
@@ -741,6 +776,22 @@ mod tests {
         );
         // Nothing more after the device is gone.
         assert_eq!(run(&[E::Removed, E::Mount]), (S::Gone, vec![Step::Forget]));
+    }
+
+    /// A folder that is moved into the Recycle Bin is deleted, not renamed.
+    #[test]
+    fn a_folder_moved_to_the_recycle_bin_is_gone() {
+        let from = PathBuf::from(r"C:\a\x");
+        let bin = PathBuf::from(r"C:\$RECYCLE.BIN\S-1-5-21\$RAB12CD");
+        assert_eq!(
+            moved(from.clone(), bin),
+            DriveEvent::FolderGone(from.clone())
+        );
+        let to = PathBuf::from(r"C:\a\y");
+        assert_eq!(
+            moved(from.clone(), to.clone()),
+            DriveEvent::Renamed { from, to }
+        );
     }
 
     #[test]

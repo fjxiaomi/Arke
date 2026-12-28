@@ -19,14 +19,15 @@ use gpui::{
     CursorStyle, DispatchPhase, ElementId, ElementInputHandler, Entity, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, Font, GlobalElementId, IndentAdjustment, KeyBinding,
     LayoutId, LineFragment, LineLayout, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun, UTF16Selection,
-    UnderlineStyle, Window, actions, anchored, deferred, div, fill, point, prelude::*, px,
-    relative, size, svg,
+    PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, Subscription, TextRun,
+    UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative,
+    size, svg,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
+use crate::components::click_away;
 use crate::theme::{self, UiFont as _};
 
 actions!(
@@ -98,6 +99,9 @@ pub fn bind_keys(cx: &mut App) {
     let ctx = Some(CONTEXT);
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, ctx),
+        // The same in a Windows edit box, and what some input methods send (#2565). With Ctrl as
+        // well it does nothing there, so it is left alone here.
+        KeyBinding::new("shift-backspace", Backspace, ctx),
         KeyBinding::new("delete", Delete, ctx),
         KeyBinding::new("left", Left, ctx),
         KeyBinding::new("right", Right, ctx),
@@ -151,6 +155,53 @@ pub enum InputEvent {
     Cancel,
     /// Content changed (typing, delete, paste, IME composition). Not fired by `set_text`.
     Changed,
+}
+
+/// How a [`rename_box`] was left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameEnd {
+    /// Enter was pressed.
+    Enter,
+    /// Escape was pressed.
+    Escape,
+    /// The keyboard went elsewhere.
+    Blur,
+}
+
+/// A box that renames something where it is shown: `field` with `text` in it, all selected.
+/// `done` hears how it was left. The caller gives it the keyboard, and keeps the subscriptions as
+/// long as the box.
+pub fn rename_box<T: 'static>(
+    field: impl FnOnce(&mut Context<TextInput>) -> TextInput,
+    text: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut Context<T>,
+    // Not `Copy`: here that is the action of Ctrl+C.
+    done: impl Fn(&mut T, RenameEnd, &mut Window, &mut Context<T>) + Clone + 'static,
+) -> (Entity<TextInput>, [Subscription; 2]) {
+    let input = cx.new(|cx| {
+        let mut input = field(cx);
+        input.set_text(text, cx);
+        input.select_all_text(cx);
+        input
+    });
+    let focus = input.read(cx).focus_handle(cx);
+    let left = done.clone();
+    let subscriptions = [
+        cx.subscribe_in(
+            &input,
+            window,
+            move |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Confirm => done(this, RenameEnd::Enter, window, cx),
+                InputEvent::Cancel => done(this, RenameEnd::Escape, window, cx),
+                InputEvent::Changed => {}
+            },
+        ),
+        cx.on_blur(&focus, window, move |this, window, cx| {
+            left(this, RenameEnd::Blur, window, cx);
+        }),
+    ];
+    (input, subscriptions)
 }
 
 #[expect(
@@ -1127,12 +1178,8 @@ impl TextInput {
         else {
             return start;
         };
-        if position.y < bounds.top() {
-            return start;
-        }
-        if position.y > bounds.bottom() {
-            return (self.content.len(), CaretSide::default());
-        }
+        // One line: only how far along it the pointer is counts, so a drag that leaves the box
+        // above or below keeps its place, as in a Windows edit box (#2633).
         let (offset, side) = offset_for_x(line, position.x - bounds.left() + self.scroll_x);
         // `line` is from the last frame. If the text changed since (Tab completing the path during
         // a drag), the offset may be past the end or inside a character of the new text.
@@ -2563,30 +2610,9 @@ impl TextInput {
         );
         let viewport = window.viewport_size();
         // A click anywhere else only closes the menu.
-        let scrim = deferred(
-            anchored().position(point(px(0.), px(0.))).child(
-                div()
-                    .id("text-input-menu-scrim")
-                    .w(viewport.width)
-                    .h(viewport.height)
-                    .occlude()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.close_menu(cx);
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.close_menu(cx);
-                        }),
-                    ),
-            ),
-        )
-        .with_priority(MENU_PRIORITY);
+        let close = cx.listener(|this, _: &MouseDownEvent, _, cx| this.close_menu(cx));
+        let scrim =
+            click_away("text-input-menu-scrim", viewport, close).with_priority(MENU_PRIORITY);
         Some(scrim.into_any_element())
     }
 
@@ -3316,6 +3342,37 @@ mod stale_layout_tests {
         // After the release, moving does not extend the selection any more.
         cx.simulate_mouse_move(left, None, gpui::Modifiers::none());
         assert_eq!(range(cx), 5..11);
+    }
+
+    /// Dragged out above or below, the selection of a one-line field stays where the pointer is
+    /// along the text, as in a Windows edit box, instead of jumping to its start or end (#2633).
+    #[gpui::test]
+    fn dragging_above_or_below_the_field_keeps_the_place_in_the_text(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (input, cx) = cx.add_window_view(|_, cx| {
+            let mut input = TextInput::new("", cx);
+            input.set_text("hello world", cx);
+            input
+        });
+        cx.run_until_parked();
+        let (bounds, line) = input.update(cx, |input, _| {
+            (
+                input.last_bounds.expect("drawn"),
+                input.last_layout.clone().expect("drawn"),
+            )
+        });
+        let at = |ix: usize, y| point(bounds.left() + line.x_for_index(ix), y);
+        cx.simulate_mouse_down(
+            at(2, bounds.center().y),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        for y in [bounds.top() - px(40.), bounds.bottom() + px(40.)] {
+            cx.simulate_mouse_move(at(8, y), Some(MouseButton::Left), gpui::Modifiers::none());
+            let range = input.update(cx, |input, _| input.selected_range.clone());
+            assert_eq!(range, 2..8, "the pointer at {y:?}");
+        }
     }
 }
 

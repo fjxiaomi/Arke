@@ -32,7 +32,6 @@ use gpui::{
     KeyBinding, Pixels, ScrollHandle, SharedString, Subscription, UniformListScrollHandle,
     WeakEntity, Window, actions, div, point, prelude::*, px, svg,
 };
-use rust_i18n::t;
 
 use super::Workspace;
 use crate::a11y::A11yExt as _;
@@ -66,13 +65,15 @@ mod tiles;
 
 use registry::{PAGES, PageDef};
 
+pub(in crate::workspace) use registry::report_summary;
+
 pub(crate) use rows::flyout_switch;
 // The About page's removal card is the only user outside; it is Windows-only.
 #[cfg(windows)]
 pub(in crate::workspace) use rows::card;
 pub(in crate::workspace) use rows::{
-    Ui, card_min_h, choice_with, expander, expander_spoken, group, row_control, row_icon, row_text,
-    set, text_button,
+    Ui, card_min_h, choice_with, expander, expander_spoken, group, read_row, readable, row_control,
+    row_icon, row_text, set, text_button, text_column,
 };
 pub(in crate::workspace) use startup::{AUTOSTART_TITLE, START_MENU_TITLE};
 pub(in crate::workspace) use tiles::{Held, OnPick, TileLook, radio_group_with};
@@ -99,7 +100,6 @@ fn page_max_w() -> gpui::Pixels {
 
 pub(super) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("ctrl-,", OpenSettings, Some("Workspace")),
         KeyBinding::new("escape", CloseSettings, Some("SettingsPage")),
         KeyBinding::new("up", DropdownUp, Some("SettingsPage")),
         KeyBinding::new("down", DropdownDown, Some("SettingsPage")),
@@ -212,6 +212,8 @@ pub(crate) struct SettingsPanel {
     preview_input: Entity<TextInput>,
     /// The message the external preview program is sent when the selection changes.
     switch_input: Entity<TextInput>,
+    /// The language the boxes' placeholders are in ([`Self::translate_boxes`]).
+    boxes_language: crate::settings::Language,
     /// Keyboard shortcuts: search and the key being recorded.
     shortcuts: shortcuts::Page,
     backup: Option<backup::BackupNote>,
@@ -846,6 +848,7 @@ impl SettingsPanel {
         subscriptions.push(cx.observe_in(&store, window, |this, _, window, cx| {
             this.sync_accent_input(window, cx);
             this.read_font_weights(cx);
+            this.translate_boxes(cx);
             this.sync_text_boxes(window, cx);
             this.sync_exclude_box(window, cx);
             cx.notify();
@@ -921,6 +924,7 @@ impl SettingsPanel {
             copy_input,
             preview_input,
             switch_input,
+            boxes_language: settings.language,
             shortcuts,
             backup: None,
             dropdown: None,
@@ -973,13 +977,11 @@ impl SettingsPanel {
         self.font_weights = (family.clone(), Rc::default());
         let shell = Arc::clone(&self.shell);
         let locale = rust_i18n::locale().to_string();
-        let (tx, rx) = flume::bounded(1);
         let asked = family.clone();
-        crate::explorer::spawn_thread("font-weights", move || {
-            let _ = tx.send(shell.font_weights(&asked, &locale));
-        });
+        let weights =
+            crate::ask::on_thread("font-weights", move || shell.font_weights(&asked, &locale));
         cx.spawn(async move |this, cx| {
-            let Ok(weights) = rx.recv_async().await else {
+            let Some(weights) = weights.await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
@@ -1254,8 +1256,11 @@ impl SettingsPanel {
         &self,
         search_box: AnyElement,
         window: &Window,
-        cx: &App,
+        cx: &mut App,
     ) -> impl IntoElement + use<> {
+        let workspace = self.workspace.upgrade();
+        let caption =
+            workspace.map_or_default(|ws| ws.update(cx, |ws, cx| ws.page_caption(window, cx)));
         let middle = Workspace::page_title_middle(
             t!("settings.title").into_owned(),
             Icon::Settings,
@@ -1277,7 +1282,7 @@ impl SettingsPanel {
                 d.child(Workspace::window_lead_of(self.workspace.clone(), cx))
             })
             .children(middle)
-            .child(crate::explorer::caption_buttons(window))
+            .children(caption)
     }
 
     /// The category list on the left of the paper. As icons (`compact`), resting the pointer on

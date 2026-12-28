@@ -16,50 +16,18 @@ use std::sync::Arc;
 
 use gpui::{Bounds, Modifiers, MouseButton, Pixels, point, px, size};
 
+use super::kit::{
+    bounds, change_and_settle as change, click_and_settle as click, current, drawn, settle,
+};
 use super::*;
 use crate::layout::{EditLayout, Item};
-use crate::settings::{
-    NavPlace, Settings, SettingsStore, SidebarSection, TabLayout, TabStripPlace,
-};
+use crate::settings::{NavPlace, SidebarSection, TabLayout, TabStripPlace};
 
 const HERE: &str = r"C:\w";
-
-fn settle(cx: &mut VisualTestContext) {
-    for _ in 0..4 {
-        cx.update(|window, _| window.refresh());
-        cx.run_until_parked();
-    }
-}
-
-fn change(cx: &mut VisualTestContext, f: impl FnOnce(&mut Settings) + 'static) {
-    cx.update(|_, cx| SettingsStore::global(cx).update(cx, |s, cx| s.update(f, cx)));
-    settle(cx);
-}
-
-fn current(cx: &mut VisualTestContext) -> Settings {
-    cx.update(|_, cx| SettingsStore::global(cx).read(cx).settings.clone())
-}
-
-fn drawn(cx: &mut VisualTestContext, selector: &str) -> bool {
-    let id: &'static str = selector.to_owned().leak();
-    cx.debug_bounds(id).is_some()
-}
-
-fn bounds(cx: &mut VisualTestContext, selector: &str) -> Bounds<Pixels> {
-    let id: &'static str = selector.to_owned().leak();
-    cx.debug_bounds(id)
-        .unwrap_or_else(|| panic!("{selector} is drawn"))
-}
 
 /// Whether the editor's handle `piece` sits over the window's own `real` control.
 fn over(cx: &mut VisualTestContext, piece: &str, real: &str) -> bool {
     bounds(cx, piece).contains(&bounds(cx, real).center())
-}
-
-fn click(cx: &mut VisualTestContext, selector: &str) {
-    let at = bounds(cx, selector).center();
-    cx.simulate_click(at, Modifiers::none());
-    settle(cx);
 }
 
 /// Whether a screen reader was told `text` (a status line read as it changes).
@@ -506,6 +474,37 @@ fn the_bin_hides_and_a_click_shows(cx: &mut TestAppContext) {
     assert!(!drawn(cx, "hidden-section-network"));
 }
 
+/// A button dragged from the bar down to the bin passes the end of the file list: the list
+/// stays where it is, unlike under a dragged file.
+#[gpui::test]
+fn a_dragged_button_does_not_scroll_the_files_under_it(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    let files = (0..80).map(|i| file(&format!("f{i:02}.txt"), 1)).collect();
+    fs.insert_dir(HERE, files);
+    let (ws, cx) = setup_workspace_with(cx, fs, Arc::new(FakeShell::default()), HERE);
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(HERE));
+    cx.simulate_resize(size(px(1600.), px(900.)));
+    change(cx, |st| st.layout_tip_seen = true);
+    edit(cx);
+    let first = bounds(cx, "row-0");
+    let tray = bounds(cx, "layout-tray");
+
+    hold(cx, "layout-piece-sort", "row-0");
+    let mut at = first.center();
+    while at.y < tray.top() {
+        at.y += px(6.);
+        cx.simulate_mouse_move(at, Some(MouseButton::Left), Modifiers::none());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(20));
+        cx.run_until_parked();
+    }
+    assert!(cx.update(|_, cx| cx.has_active_drag()), "still dragged");
+    settle(cx);
+    assert!(drawn(cx, "row-0"));
+    assert_eq!(bounds(cx, "row-0").top(), first.top());
+}
+
 /// From the command palette's entry, without the mouse: Shift+Alt moves Back among the
 /// buttons beside it and, past the end, on to the pane bar, alone; Tab goes on to Forward,
 /// Delete on Refresh hides it (it stays where it is, faded), Enter shows it again; a screen
@@ -839,6 +838,7 @@ fn the_region_names_stay_apart_and_in_the_window(cx: &mut TestAppContext) {
         "layout-region-nav-tag",
         "layout-region-nav-pane-tag",
         "layout-region-sidebar-tag",
+        "layout-region-foot-tag",
         "layout-region-pane-bar-tag",
         "layout-place-pane-bar-tag",
         "layout-place-sidebar-top-tag",
@@ -861,6 +861,16 @@ fn the_region_names_stay_apart_and_in_the_window(cx: &mut TestAppContext) {
                     "{case}: {name} {one:?} overlaps {other_name} {other:?}"
                 );
             }
+        }
+        // #2881: none lies over the icon of Settings, in the sidebar's bottom row.
+        let settings = bounds(cx, "open-settings");
+        let side = crate::theme::icon();
+        let icon = Bounds::centered_at(settings.center(), size(side, side));
+        for (name, tag) in &shown {
+            assert!(
+                !tag.intersects(&icon),
+                "{case}: {name} {tag:?} covers Settings {icon:?}"
+            );
         }
         let sidebar = bounds(cx, "layout-region-sidebar");
         assert!(

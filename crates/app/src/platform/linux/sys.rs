@@ -14,6 +14,7 @@ pub(crate) use arke_platform::linux::gvfs_devices::Gvfs as SystemPortable;
 pub(crate) use arke_platform::linux::locale::{system_display_locale, ui_locale, user_locale_name};
 /// Remembered passwords: the desktop's keyring (Secret Service).
 pub(crate) use arke_platform::linux::secrets::SecretService as SystemSecrets;
+pub(crate) use arke_platform::linux::system::locale_encoding as ansi_encoding;
 /// Closes the descriptor of a ring of frames a video host handed over (`video_host.rs`).
 pub(crate) use arke_video::ring::close as close_shared_handle;
 

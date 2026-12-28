@@ -57,9 +57,10 @@ struct Row {
     lead: bool,
 }
 
-/// The row's keyboard state, kept between frames.
-pub(super) struct ToolbarKeys {
-    pub(super) focus: FocusHandle,
+/// The row's keyboard state, kept between frames. The Recycle Bin's command bar is such a row too
+/// (`recycle_bin/sort.rs`, #1042).
+pub(crate) struct ToolbarKeys {
+    pub(crate) focus: FocusHandle,
     /// The button the keyboard is on, by id.
     at: Option<&'static str>,
     /// The buttons drawn last frame, in order, while the row had the focus.
@@ -72,7 +73,7 @@ pub(super) struct ToolbarKeys {
 }
 
 impl ToolbarKeys {
-    pub(super) fn new(focus: FocusHandle) -> Self {
+    pub(crate) fn new(focus: FocusHandle) -> Self {
         Self {
             focus,
             at: None,
@@ -82,8 +83,14 @@ impl ToolbarKeys {
         }
     }
 
+    /// The keyboard goes to the row, on its first button.
+    pub(crate) fn enter(&mut self, window: &mut Window, cx: &mut App) {
+        self.at = None;
+        window.focus(&self.focus, cx);
+    }
+
     /// The row's buttons are about to be built; `held`: the row has the focus, `ring`: by key.
-    pub(super) fn begin(&self, held: bool, ring: bool) {
+    pub(crate) fn begin(&self, held: bool, ring: bool) {
         let at = self.at;
         let drawn = Rc::clone(&self.drawn);
         ROW.with_borrow_mut(|row| {
@@ -116,7 +123,7 @@ impl ToolbarKeys {
 
     /// The row's buttons are built. Returns `true` when another frame is needed: the button the
     /// keyboard was on is gone (the first takes its place).
-    pub(super) fn end(&mut self) -> bool {
+    pub(crate) fn end(&mut self) -> bool {
         let Some(row) = ROW.with_borrow_mut(Option::take) else {
             self.buttons.clear();
             return false;
@@ -137,7 +144,7 @@ impl ToolbarKeys {
 
     /// Moves along the row for `key` (Left, Right, Home, End); `false` for any other key. The
     /// ends don't wrap round.
-    fn step(&mut self, key: &str) -> bool {
+    pub(crate) fn step(&mut self, key: &str) -> bool {
         let Some(last) = self.buttons.len().checked_sub(1) else {
             return false;
         };
@@ -163,6 +170,25 @@ impl ToolbarKeys {
             .iter()
             .find(|(id, _)| *id == at)
             .map(|(_, press)| Rc::clone(press))
+    }
+
+    /// Space or Enter on a view's row (a keyboard click, which GPUI gives the focused element):
+    /// the click of the button it is on. Run outside the view's update, as a click on the button
+    /// is.
+    pub(crate) fn press<V: 'static>(
+        view: &WeakEntity<V>,
+        row: fn(&V) -> &Self,
+        event: &ClickEvent,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if !matches!(event, ClickEvent::Keyboard(_)) {
+            return;
+        }
+        let press = view.upgrade().and_then(|view| row(view.read(cx)).current());
+        if let Some(press) = press {
+            press(event, window, cx);
+        }
     }
 }
 
@@ -221,7 +247,7 @@ fn stop(el: Stateful<Div>, id: &'static str, press: Press) -> Stateful<Div> {
 
 /// Buttons of the pane row. Outside the row, or while it doesn't have the focus, these are just
 /// `on_click` and nothing.
-pub(super) trait ToolbarStop: Sized {
+pub(crate) trait ToolbarStop: Sized {
     /// `on_click`, and the row's button `id` (unique in the row, the same in every state).
     fn toolbar_button(
         self,
@@ -284,8 +310,7 @@ impl Explorer {
 
     /// F6: the keyboard goes to the pane row, on its first button.
     pub(crate) fn focus_toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.toolbar.at = None;
-        window.focus(&self.toolbar.focus, cx);
+        self.toolbar.enter(window, cx);
         cx.notify();
     }
 
@@ -349,25 +374,6 @@ impl Explorer {
         cx.stop_propagation();
         cx.notify();
     }
-
-    /// Space or Enter on the row (a keyboard click, which GPUI gives the focused element): the
-    /// click of the button it is on. Run outside the pane's update, as a click on the button is.
-    pub(super) fn toolbar_press(
-        this: &WeakEntity<Self>,
-        event: &ClickEvent,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if !matches!(event, ClickEvent::Keyboard(_)) {
-            return;
-        }
-        let press = this
-            .upgrade()
-            .and_then(|this| this.read(cx).toolbar.current());
-        if let Some(press) = press {
-            press(event, window, cx);
-        }
-    }
 }
 
 // ───────────────────────── The row's flyouts ─────────────────────────
@@ -380,23 +386,89 @@ impl Explorer {
 /// choices are read as focused in turn (`aria_active_descendant`). Opened with the mouse, it
 /// leaves the focus where it was, as before. The Sort flyout's choices side by side and its
 /// submenu take Left and Right as `explorer/sortopts.rs` says.
-pub(super) struct FlyoutKeys {
-    focus: FocusHandle,
+///
+/// The Recycle Bin's Sort flyout has the same keys (`recycle_bin/sort.rs`, #1042).
+pub(crate) struct FlyoutKeys {
+    pub(crate) focus: FocusHandle,
     /// The choice the keyboard is on, in [`Explorer::flyout_choices`].
-    pub(super) at: usize,
+    pub(crate) at: usize,
     /// Where the focus was when the flyout took it; `None`: the row.
     back: Option<FocusHandle>,
 }
 
 impl FlyoutKeys {
     /// Keys for flyouts focused with `focus`.
-    pub(super) const fn new(focus: FocusHandle) -> Self {
+    pub(crate) const fn new(focus: FocusHandle) -> Self {
         Self {
             focus,
             at: 0,
             back: None,
         }
     }
+
+    /// Whether the open flyout has the keyboard.
+    pub(crate) fn held(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+    }
+
+    /// How choice `ix` of the open flyout is drawn: read as focused while the flyout has the
+    /// keyboard and it is the one the keyboard is on, with the ring when by key.
+    pub(crate) fn mark(&self, ix: Option<usize>, window: &Window) -> Mark {
+        let on = ix.is_some_and(|ix| ix == self.at) && self.held(window);
+        (on, on && window.last_input_was_keyboard())
+    }
+
+    /// The flyout opened from the keyboard or by a screen reader takes the focus, on choice `at`;
+    /// `row`: the row its button is in.
+    pub(crate) fn enter(
+        &mut self,
+        at: usize,
+        row: &ToolbarKeys,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.back = window
+            .focused(cx)
+            .filter(|f| *f != self.focus && *f != row.focus);
+        self.at = at;
+        window.focus(&self.focus, cx);
+    }
+
+    /// The flyout closed: if it had the keyboard, the focus goes back where it was, to the `row`
+    /// on `button` unless it came from elsewhere. Returns whether it had it.
+    pub(crate) fn leave(
+        &mut self,
+        button: &'static str,
+        row: &mut ToolbarKeys,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        if !self.held(window) {
+            return false;
+        }
+        if let Some(back) = self.back.take() {
+            window.focus(&back, cx);
+        } else {
+            row.at = Some(button);
+            window.focus(&row.focus, cx);
+        }
+        true
+    }
+}
+
+/// Where `key` (with `shift`) takes the keyboard from choice `at` of a flyout whose choices end at
+/// `last`, one after the other; `None` for a key that doesn't move it.
+pub(super) fn step_through((key, shift): (&str, bool), at: usize, last: usize) -> Option<usize> {
+    Some(match (key, shift) {
+        // Tab goes round the choices, as in a dialog (#795); the arrows stop at the ends.
+        ("tab", true) => (at + last) % (last + 1),
+        ("tab", false) => (at + 1) % (last + 1),
+        ("up" | "left", false) => at.saturating_sub(1),
+        ("down" | "right", false) => (at + 1).min(last),
+        ("home", false) => 0,
+        ("end", false) => last,
+        _ => return None,
+    })
 }
 
 /// A choice in a flyout, in the order the keyboard goes through them.
@@ -477,7 +549,7 @@ impl Explorer {
 }
 
 /// Whether a choice is the one the keyboard is on, and whether it shows the ring (by key).
-pub(super) type Mark = (bool, bool);
+pub(crate) type Mark = (bool, bool);
 
 impl Explorer {
     /// The open flyout's choices, in order; none while neither is open.
@@ -493,7 +565,7 @@ impl Explorer {
 
     /// Whether the open flyout has the keyboard.
     pub(super) fn flyout_held(&self, window: &Window) -> bool {
-        self.flyout.focus.is_focused(window)
+        self.flyout.held(window)
     }
 
     /// An open flyout's panel, which hears the keys while it has the keyboard. Only then does it
@@ -514,11 +586,9 @@ impl Explorer {
             .on_click(cx.listener(Self::flyout_press))
     }
 
-    /// How choice `ix` of the open flyout is drawn: read as focused while the flyout has the
-    /// keyboard and it is the one the keyboard is on, with the ring when by key.
+    /// How choice `ix` of the open flyout is drawn ([`FlyoutKeys::mark`]).
     pub(super) fn flyout_mark(&self, ix: Option<usize>, window: &Window) -> Mark {
-        let on = ix.is_some_and(|ix| ix == self.flyout.at) && self.flyout_held(window);
-        (on, on && window.last_input_was_keyboard())
+        self.flyout.mark(ix, window)
     }
 
     /// A flyout was opened or closed from the keyboard or by a screen reader: open, it takes the
@@ -535,11 +605,7 @@ impl Explorer {
             self.flyout_return(button, window, cx);
             return;
         }
-        self.flyout.back = window
-            .focused(cx)
-            .filter(|f| *f != self.flyout.focus && *f != self.toolbar.focus);
-        self.flyout.at = at;
-        window.focus(&self.flyout.focus, cx);
+        self.flyout.enter(at, &self.toolbar, window, cx);
         cx.notify();
     }
 
@@ -551,16 +617,9 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.flyout_held(window) {
-            return;
+        if self.flyout.leave(button, &mut self.toolbar, window, cx) {
+            cx.notify();
         }
-        if let Some(back) = self.flyout.back.take() {
-            window.focus(&back, cx);
-        } else {
-            self.toolbar.at = Some(button);
-            window.focus(&self.toolbar.focus, cx);
-        }
-        cx.notify();
     }
 
     /// Keys in a flyout that has the keyboard (see [`FlyoutKeys`]).
@@ -618,14 +677,10 @@ impl Explorer {
                 }
                 at
             }
-            // Tab goes round the choices, as in a dialog (#795); the arrows stop at the ends.
-            ("tab", true) => (at + last) % (last + 1),
-            ("tab", false) => (at + 1) % (last + 1),
-            ("up" | "left", false) => at.saturating_sub(1),
-            ("down" | "right", false) => (at + 1).min(last),
-            ("home", false) => 0,
-            ("end", false) => last,
-            _ => return,
+            _ => match step_through((key, m.shift), at, last) {
+                Some(to) => to,
+                None => return,
+            },
         };
         self.flyout.at = to;
         if sort {

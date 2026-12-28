@@ -41,10 +41,10 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Window, canvas, div, prelude::*,
     px,
 };
-use rust_i18n::t;
 
 use super::layout::{self, SearchBox};
 use super::scope::Scope;
+use super::toolbar::ToolbarKeys;
 use super::{Explorer, ExplorerEvent, FocusFilter, GoUp};
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
@@ -669,7 +669,7 @@ impl Explorer {
                     .track_focus(&self.toolbar.focus)
                     .on_key_down(cx.listener(Self::toolbar_key))
                     .on_click(move |event, window, cx| {
-                        Self::toolbar_press(&this, event, window, cx);
+                        ToolbarKeys::press(&this, |pane| &pane.toolbar, event, window, cx);
                     })
             })
             .flex()

@@ -61,6 +61,7 @@ use arke_core::filetype::{
     sniffed_kind, wants_system_icon, wants_type_icon, wants_url_icon,
 };
 use arke_core::loader::Loader;
+use arke_core::recent::Recent;
 use arke_core::thumb_cache::{ThumbCache, ThumbKey};
 use arke_core::thumbs::{
     PICTURE_HEAD, SOURCE_SIZES, Thumbnail, decode_thumbnail, exif_preview_unscaled,
@@ -252,35 +253,39 @@ type FileVersion = (PathBuf, Option<SystemTime>, u64);
 /// Files found to have no thumbnail (design files, and types that have a thumbnail provider
 /// registered but made none for this file) this run: they get their type's icon instead, and
 /// aren't read again until they change.
-static NO_PREVIEW: LazyLock<Mutex<HashSet<FileVersion>>> = LazyLock::new(Mutex::default);
-/// Forgotten past this many, so a long session over many folders doesn't grow it for good.
-const NO_PREVIEW_MAX: usize = 4096;
+static NO_PREVIEW: LazyLock<Mutex<Files>> = LazyLock::new(|| Mutex::new(Files::new(FILES_KEPT)));
+/// The files looked at last, so a long session over many folders doesn't grow it for good.
+type Files = Recent<FileVersion, ()>;
+/// Files remembered in one [`Recent`]: many screens of them.
+const FILES_KEPT: usize = 2048;
 
 fn has_no_preview(path: &Path, entry: &Entry) -> bool {
-    NO_PREVIEW
-        .lock()
-        .contains(&(path.to_path_buf(), entry.modified, entry.size))
+    remembered(&NO_PREVIEW, path, entry)
 }
 
 fn remember_no_preview(key: &MediaKey) {
     remember(&mut NO_PREVIEW.lock(), key);
 }
 
-fn remember(files: &mut HashSet<FileVersion>, key: &MediaKey) {
-    if files.len() >= NO_PREVIEW_MAX {
-        files.clear();
-    }
-    files.insert((key.path.clone(), key.modified, key.size));
+fn remember(files: &mut Files, key: &MediaKey) {
+    files.insert((key.path.clone(), key.modified, key.size), ());
+}
+
+fn remembered(files: &Mutex<Files>, path: &Path, entry: &Entry) -> bool {
+    let mut files = files.lock();
+    // Nearly always empty: asked for every picture in every frame, so the path isn't copied then.
+    !files.is_empty()
+        && files
+            .get(&(path.to_path_buf(), entry.modified, entry.size))
+            .is_some()
 }
 
 /// Images and PDFs Arke couldn't make a thumbnail of this run: Windows is asked instead (#751),
 /// by the loader that waits for the thumbnail host, so the others' threads don't.
-static ASK_WINDOWS: LazyLock<Mutex<HashSet<FileVersion>>> = LazyLock::new(Mutex::default);
+static ASK_WINDOWS: LazyLock<Mutex<Files>> = LazyLock::new(|| Mutex::new(Files::new(FILES_KEPT)));
 
 fn asks_windows(path: &Path, entry: &Entry) -> bool {
-    let files = ASK_WINDOWS.lock();
-    // Nearly always empty: asked for every picture in every frame, so the path isn't copied then.
-    !files.is_empty() && files.contains(&(path.to_path_buf(), entry.modified, entry.size))
+    remembered(&ASK_WINDOWS, path, entry)
 }
 
 /// What a shortcut points at, when its picture may stand for the shortcut's (#1660): the target
@@ -368,8 +373,6 @@ fn read_link_target(
 /// A shortcut is read again, to see whether its target changed or came back, once its answer is
 /// this old and the shortcut is on screen. The old answer shows meanwhile.
 const SHORTCUT_RECHECK: Duration = Duration::from_secs(30);
-/// Shortcuts' answers kept; forgotten all at once past this many.
-const SHORTCUTS_MAX: usize = 4096;
 
 /// What the shortcut at `link` points at, if the picture of that stands for its own: a file, not a
 /// folder, not online-only, on a fixed disk of this computer. Only the `.lnk` is read first; the
@@ -414,15 +417,17 @@ fn read_shortcut_target(
 /// - A thumbnail already in Arke's cache reads nothing over the line: it doesn't wait for a turn.
 /// - Nothing while Arke copies from or to the place ([`crate::op_queue::transfers_at`]): the copy
 ///   has the line.
-/// - Not the icons of programs and shortcuts, which are read from each file (shortcuts from what
-///   they point at too): they keep the type's icon, as with thumbnails off.
+/// - A program's own icon too (#2892), which is read from a small part of the file. Not a
+///   shortcut's: it is read from what the shortcut points at, which may be on yet another server,
+///   so shortcuts keep the type's icon, as with thumbnails off.
 const NET_PER_PLACE: usize = 1;
 /// How often what the lane holds back is looked at again while it waits, besides when a read ends:
 /// a copy at the place ends without telling the lane.
 const NET_POLL: Duration = Duration::from_millis(500);
 
 /// How many of a loader's `threads` may be reading over the network at once: all but one, so the
-/// local disks always have one; a loader of one thread gives it, as it has no other.
+/// local disks always have one; a loader of one thread gives it, as it has no other (the
+/// thumbnail host's, whose requests end after a while).
 const fn network_share(threads: usize) -> usize {
     if threads > 1 { threads - 1 } else { 1 }
 }
@@ -541,8 +546,9 @@ const DEVICE_PX: u32 = 384;
 /// The layout of the prints on a folder's icon ([`arke_core::folder_pictures`]), part of the key
 /// its picture is kept under in the thumbnail cache: raised when the layout changes, so a picture
 /// kept on disk by an older version isn't shown. 0 was #324's smaller prints; 1 the bigger ones
-/// that videos may show in (#1001); 2 has the type of a file where there is no picture (#2185).
-const FOLDER_PICTURES_LAYOUT: u64 = 2;
+/// that videos may show in (#1001); 2 has the type of a file where there is no picture (#2185); 3
+/// has images only Windows decodes, where that type was shown (#2868).
+const FOLDER_PICTURES_LAYOUT: u64 = 3;
 
 /// Added to the size in the key of a picture that Windows' thumbnail providers made (not of a
 /// video or music: those have no transparency), above any real file size: up to 0.14.1 a see-through
@@ -945,7 +951,7 @@ pub(crate) struct MediaStore {
     shortcut_loader: Loader<FileVersion>,
     /// What each shortcut shown pointed at when it was read, and when; `None`: nothing whose
     /// picture may stand for its own.
-    shortcuts: HashMap<FileVersion, (Option<ShortcutTarget>, Instant)>,
+    shortcuts: Recent<FileVersion, (Option<ShortcutTarget>, Instant)>,
     /// The shortcuts on screen this frame that aren't answered yet (or are due to be read again),
     /// nearest first, and the same as a set; given to `shortcut_loader` as the frame ends.
     shortcut_asks: Vec<FileVersion>,
@@ -1155,7 +1161,7 @@ fn url_look(
 static URL_ICONS_LOGGED: arke_core::once::Seen = arke_core::once::Seen::new();
 
 /// The pictures on the icon of the folder `dir`, at `px`: one read of its listing, then the
-/// thumbnails of its first pictures, or of its videos (#1001; a frame Windows makes in the
+/// thumbnails of its first pictures, or of its videos (#1001; those Windows makes come from the
 /// thumbnail host, as for the grid). Those the grid made for the same size are taken from the
 /// cache, the others made and kept for it, reading as the grid does (`picture_thumbnail`, taking
 /// turns on a spinning disk); laid out by [`arke_core::folder_pictures::compose`]. Without any it
@@ -1184,23 +1190,32 @@ fn folder_pictures(
             break;
         }
         let path = dir.join(&*entry.name);
-        let key = ThumbKey {
+        let by_windows = arke_core::folder_pictures::made_by_windows(entry);
+        let key = MediaKey {
             path: path.clone(),
             modified: entry.modified,
             size: entry.size,
+            kind: if by_windows {
+                MediaKind::Video
+            } else {
+                MediaKind::Thumbnail
+            },
             px,
         };
-        let photo = thumb_cache().load(&key, || {
-            if arke_core::folder_pictures::is_video(entry) {
-                // None when the host can't be asked or Windows has no frame: the next one is
+        let photo = thumb_cache().load(&key.thumb_key(), || {
+            if by_windows {
+                // None when the host can't be asked or Windows has no picture: the next one is
                 // taken instead.
                 return match shell.video_thumbnail(&path, px.max(1)) {
                     Ok(frame) => frame,
                     Err(e) => {
-                        log::info!("folder picture: no frame of {}: {e}", path.display());
+                        log::info!("folder picture: none of {}: {e}", path.display());
                         None
                     }
                 };
+            }
+            if arke_core::raw::is_raw_extension(entry.extension()) {
+                return arke_core::thumbs::raw_thumbnail(fs, &path, px.max(1));
             }
             let turn = turns.turn(&path);
             // Only folders on local disks show their pictures: read whole, in one go.
@@ -1231,12 +1246,15 @@ static FOLDER_PICTURES_LOGGED: arke_core::once::Seen = arke_core::once::Seen::ne
 
 /// The default apps' icons read this run, by extension and the size asked (#280), for the system
 /// icon loader alone: a badge evicted with the decoded pictures and wanted again is taken from
-/// here instead of asking Windows again. Forgotten past [`APP_ICONS_MAX`].
-#[derive(Default)]
-struct AppIcons(Mutex<HashMap<(String, u32), Option<Thumbnail>>>);
+/// here instead of asking Windows again.
+struct AppIcons(Mutex<Recent<(String, u32), Option<Thumbnail>>>);
 
-/// Badges [`AppIcons`] keeps: one per type and size seen, so a few hundred at most in practice.
-const APP_ICONS_MAX: usize = 512;
+impl Default for AppIcons {
+    /// One per type and size seen, so a few hundred at most in practice.
+    fn default() -> Self {
+        Self(Mutex::new(Recent::new(256)))
+    }
+}
 
 impl AppIcons {
     /// The icon for `ext` at `px`, read with `read` the first time.
@@ -1251,11 +1269,7 @@ impl AppIcons {
             return icon.clone();
         }
         let icon = read();
-        let mut icons = self.0.lock();
-        if icons.len() >= APP_ICONS_MAX {
-            icons.clear();
-        }
-        icons.insert(key, icon.clone());
+        self.0.lock().insert(key, icon.clone());
         icon
     }
 }
@@ -1485,6 +1499,13 @@ impl MenuIcon {
     /// The icon as Windows gave it.
     pub(crate) const fn original(&self) -> &Arc<RenderImage> {
         &self.image
+    }
+}
+
+/// The same image; the copy is made of it.
+impl PartialEq for MenuIcon {
+    fn eq(&self, other: &Self) -> bool {
+        self.image == other.image
     }
 }
 
@@ -1721,7 +1742,8 @@ impl MediaStore {
             let app_icons = AppIcons::default();
             let read_before = ReadVersions::default();
             let svg_renderer = cx.svg_renderer();
-            Loader::new("system-icon", 1, move |key: &MediaKey| {
+            // Two threads: a server that doesn't answer may hold one ([`network_share`]).
+            Loader::new("system-icon", 2, move |key: &MediaKey| {
                 // Asked at the size it is drawn at (Windows then returns its hand-made small
                 // frame), and brought down to exactly that: drawn from a bigger bitmap the GPU
                 // samples every few source pixels and drops one-pixel lines.
@@ -1895,7 +1917,7 @@ impl MediaStore {
             folder_pictures,
             devices,
             shortcut_loader,
-            shortcuts: HashMap::new(),
+            shortcuts: Recent::new(FILES_KEPT),
             shortcut_asks: Vec::new(),
             shortcut_asked: HashSet::new(),
             shortcuts_wanted: false,
@@ -1987,9 +2009,6 @@ impl MediaStore {
             }
             MediaEvent::Shortcut(version, target) => {
                 self.shortcut_loader.acknowledge(&version);
-                if self.shortcuts.len() >= SHORTCUTS_MAX {
-                    self.shortcuts.clear();
-                }
                 self.shortcuts.insert(version, (target, Instant::now()));
             }
             #[cfg(not(windows))]
@@ -2540,7 +2559,7 @@ impl MediaStore {
     /// [`Self::shown_key`] had it read: the one whose type's icon it shows.
     pub(crate) fn link_target(&self, path: &Path, entry: &Entry) -> Option<&Entry> {
         let version: FileVersion = (path.to_path_buf(), entry.modified, entry.size);
-        let (target, _) = self.shortcuts.get(&version)?;
+        let (target, _) = self.shortcuts.peek(&version)?;
         target.as_ref().map(|target| &target.entry)
     }
 
@@ -2619,22 +2638,25 @@ impl MediaStore {
         let Some(place) = place else {
             return false;
         };
-        if key.kind == MediaKind::SystemIcon {
+        let icon = key.kind == MediaKind::SystemIcon;
+        let ext = key
+            .path
+            .extension()
+            .filter(|_| icon)
+            .map_or_default(|ext| ext.to_string_lossy().to_ascii_lowercase());
+        if matches!(&*ext, "lnk" | "url") {
             // Said once per type, so a report tells why such files on a share keep their icon.
-            let ext = key
-                .path
-                .extension()
-                .map_or_default(|ext| ext.to_string_lossy().to_ascii_lowercase());
             if NET_NEVER_LOGGED.first(&ext) {
                 log::info!(
                     "thumbnails on network locations: .{ext} files keep their type's icon there \
-                     (their own icon would be read from each file; first seen: {})",
+                     (their own would be read from what they point at; first seen: {})",
                     key.path.display()
                 );
             }
             return true;
         }
-        if lane.running.contains(key) || thumb_cache().holds(&key.thumb_key()) {
+        // Icons aren't kept in the cache.
+        if lane.running.contains(key) || (!icon && thumb_cache().holds(&key.thumb_key())) {
             lane.let_through(key);
             return false;
         }
@@ -3158,7 +3180,7 @@ mod network_lane_tests {
     #[test]
     fn reads_are_counted_by_the_loader_that_makes_them() {
         // The loaders' threads in `lane_loader`'s order: pictures, the host, PDFs, icons.
-        let mut lane = NetLane::new([3, 1, 2, 1]);
+        let mut lane = NetLane::new([3, 1, 2, 2]);
         let photo = key("a.jpg", MediaKind::Thumbnail);
         let deck = key("deck.pptx", MediaKind::Video);
         assert!(!lane.loader_full(&photo) && !lane.loader_full(&deck));
@@ -3187,7 +3209,7 @@ mod network_lane_tests {
     /// is told which, and reads every other file whole, in one go, as before.
     #[test]
     fn only_pictures_on_the_network_are_read_in_pieces() {
-        let mut lane = NetLane::new([3, 1, 2, 1]);
+        let mut lane = NetLane::new([3, 1, 2, 2]);
         let photo = key("a.jpg", MediaKind::Thumbnail);
         lane.let_through(&photo);
         lane.let_through(&key("deck.pptx", MediaKind::Video));

@@ -20,7 +20,9 @@
 use std::io;
 
 use crate::entry::{Entry, EntryKind};
-use crate::filetype::{can_thumbnail, can_video_thumbnail};
+use crate::filetype::{
+    can_raw_thumbnail, can_shell_image_thumbnail, can_thumbnail, can_video_thumbnail,
+};
 use crate::thumbs::Thumbnail;
 
 /// Pictures on a folder icon.
@@ -83,23 +85,44 @@ impl Inside {
     }
 }
 
-/// The files of a folder that show on its icon, best first: at most [`MAX_CANDIDATES`] images the
-/// thumbnail pipeline can decode, or videos (#1001), whose frame Windows makes (never an
-/// online-only cloud file: reading it would download it). A `folder.*` or `cover.*` picture comes
-/// first, even a hidden one (media players hide theirs); then the images in File Explorer's name
-/// order, then the videos, skipping hidden ones: a picture costs less than a video's frame, so a
-/// folder of both shows its pictures. [`is_video`] tells the two apart.
+/// Whose picture a file has, the ones that cost least first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Source {
+    /// Arke decodes it: an image, or the one a camera raw file carries.
+    Decoded,
+    /// An image Arke can't decode, such as HEIC or JPEG XL (#2868): Windows' thumbnail of it.
+    SystemImage,
+    /// A video (#1001): a frame Windows makes.
+    Video,
+}
+
+impl Source {
+    fn of(entry: &Entry) -> Option<Self> {
+        if can_thumbnail(entry) || can_raw_thumbnail(entry) {
+            Some(Self::Decoded)
+        } else if can_shell_image_thumbnail(entry) {
+            Some(Self::SystemImage)
+        } else {
+            can_video_thumbnail(entry).then_some(Self::Video)
+        }
+    }
+}
+
+/// The files of a folder that show on its icon, best first: at most [`MAX_CANDIDATES`] images or
+/// videos (never an online-only cloud file: reading it would download it). A `folder.*` or
+/// `cover.*` picture comes first, even a hidden one (media players hide theirs); then the others by
+/// what their picture costs ([`Source`]), in File Explorer's name order, skipping hidden ones: a
+/// folder of images and videos shows its images.
 fn pick(listing: Vec<Entry>) -> Vec<Entry> {
-    let mut found: Vec<(bool, bool, Entry)> = listing
+    let mut found: Vec<(bool, Source, Entry)> = listing
         .into_iter()
-        .filter(|entry| can_thumbnail(entry) || is_video(entry))
-        .map(|entry| (is_cover(&entry), is_video(&entry), entry))
+        .filter_map(|entry| Some((is_cover(&entry), Source::of(&entry)?, entry)))
         .filter(|(cover, _, entry)| *cover || !entry.is_hidden())
         .collect();
-    found.sort_by(|(a_cover, a_video, a), (b_cover, b_video, b)| {
+    found.sort_by(|(a_cover, a_source, a), (b_cover, b_source, b)| {
         b_cover
             .cmp(a_cover)
-            .then_with(|| a_video.cmp(b_video))
+            .then_with(|| a_source.cmp(b_source))
             .then_with(|| a.collation().cmp(b.collation()))
     });
     found
@@ -109,10 +132,9 @@ fn pick(listing: Vec<Entry>) -> Vec<Entry> {
         .collect()
 }
 
-/// Whether a file [`pick`] chose is a video, whose picture is a frame Windows makes rather than an
-/// image Arke decodes.
-pub fn is_video(entry: &Entry) -> bool {
-    can_video_thumbnail(entry)
+/// Whether Windows makes the picture of a file [`pick`] chose, rather than Arke.
+pub fn made_by_windows(entry: &Entry) -> bool {
+    matches!(Source::of(entry), Some(Source::SystemImage | Source::Video))
 }
 
 /// A print's place on the folder icon, in sixteenths of its side: left, top, right, bottom. The
@@ -416,7 +438,7 @@ mod tests {
             file("c.webp", 10, 0),
         ]);
         assert_eq!(names(&picked), ["A.png", "b.jpg", "c.webp", "clip.mp4"]);
-        assert!(is_video(&picked[3]) && !is_video(&picked[0]));
+        assert!(made_by_windows(&picked[3]) && !made_by_windows(&picked[0]));
         let picked = pick([
             file("trip.mkv", 10, 0),
             file("empty.mp4", 0, 0),
@@ -425,6 +447,21 @@ mod tests {
             file("online.mp4", 10, 0x40_0000),
         ]);
         assert_eq!(names(&picked), ["Beach.MOV", "trip.mkv"]);
+    }
+
+    /// #2868: images Arke can't decode show too, after the ones it can and before videos.
+    #[test]
+    fn images_windows_decodes_are_picked() {
+        let picked = pick([
+            file("a.mp4", 10, 0),
+            file("b.jxl", 10, 0),
+            file("a.heic", 10, 0),
+            file("z.cr2", 10, 0),
+        ]);
+        assert_eq!(names(&picked), ["z.cr2", "a.heic", "b.jxl", "a.mp4"]);
+        let windows: Vec<bool> = picked.iter().map(made_by_windows).collect();
+        assert_eq!(windows, [false, true, true, true]);
+        assert!(pick([file("online.jxl", 10, 0x40_0000)]).is_empty());
     }
 
     #[test]

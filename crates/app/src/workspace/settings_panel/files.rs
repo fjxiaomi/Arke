@@ -9,7 +9,6 @@
 use std::borrow::Cow;
 
 use gpui::{AnyElement, ClickEvent, Context, Entity, Focusable as _, Window, prelude::*};
-use rust_i18n::t;
 
 use super::rows::{
     card, choice, command_field, set, sub_row, sub_row_with, switch, text_button, two_controls,
@@ -399,6 +398,46 @@ impl SettingsPanel {
         });
         if matches!(event, InputEvent::Confirm | InputEvent::Cancel) {
             window.focus(&self.focus, cx);
+        }
+    }
+
+    /// The boxes' placeholders, given to them as they were made, in the language chosen since.
+    /// Asked for by name: who applies the language may hear of it after this page.
+    pub(super) fn translate_boxes(&mut self, cx: &mut Context<Self>) {
+        let language = SettingsStore::global(cx).read(cx).settings.language;
+        if std::mem::replace(&mut self.boxes_language, language) == language {
+            return;
+        }
+        let locale = &*language.locale();
+        for (input, text) in [
+            (
+                &self.search.input,
+                t!("settings.find_setting", locale = locale),
+            ),
+            (
+                &self.shortcuts.search,
+                t!("shortcuts.search", locale = locale),
+            ),
+            (
+                &self.exclude_box.input,
+                t!("settings.search_exclude_hint", locale = locale),
+            ),
+            (
+                &self.image_input,
+                t!("settings.background_path", locale = locale),
+            ),
+            (
+                &self.import_input,
+                t!("backup.import_placeholder", locale = locale),
+            ),
+            (&self.app_input, t!("openwith.placeholder", locale = locale)),
+            (
+                &self.route_input,
+                t!("update.route_placeholder", locale = locale),
+            ),
+        ] {
+            let text = text.into_owned();
+            input.update(cx, |input, cx| input.set_placeholder(text, cx));
         }
     }
 

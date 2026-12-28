@@ -427,7 +427,10 @@ static PDF_MISSING: AtomicBool = AtomicBool::new(false);
 /// the one line about it is logged here, not once per file (#1729).
 pub(crate) fn note_pdf_missing() {
     if !PDF_MISSING.swap(true, Ordering::Relaxed) {
-        log::info!("Windows has no PDF component: PDFs get no thumbnail and no preview");
+        log::info!(
+            "Windows has no PDF component: PDFs show only what another program's thumbnail \
+             provider makes of them"
+        );
     }
 }
 
@@ -572,7 +575,7 @@ fn spawn() -> std::io::Result<Host> {
         return Err(std::io::Error::other("blocked (test)"));
     }
     let mut command = host_command()?;
-    let mut child = crate::platform::sys::as_background_helper(&mut command).spawn()?;
+    let mut child = crate::platform::sys::start_background_helper(&mut command)?;
     crate::platform::sys::end_with_arke(&child);
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         let _ = child.kill();

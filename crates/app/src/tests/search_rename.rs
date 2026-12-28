@@ -173,6 +173,21 @@ fn several_hits_are_renamed_together(cx: &mut TestAppContext) {
     assert!(on_disk(&fs, r"C:\s\a\idea (1).txt"));
 }
 
+/// #2837: also when they were all selected before any hit was gone to.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn all_hits_selected_first_thing_are_renamed(cx: &mut TestAppContext) {
+    let (view, cx, _fs, _shell) = search(cx);
+    select(&view, cx, 1);
+    view.update(cx, |v, _| v.search.cursor = None);
+    cx.simulate_keystrokes("ctrl-a f2");
+    view.update(cx, |v, _| {
+        let renaming = v.renaming.as_ref().expect("the box is open");
+        assert_eq!(&*renaming.name, ONE);
+        assert_eq!(renaming.batch.len(), 3);
+    });
+}
+
 /// A name taken in the hit's folder is asked about as in a folder; "no" brings the box back.
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]

@@ -7,25 +7,15 @@
 //! a job's icon and button sit on the middle of its text, a long name gives way before the item
 //! count, and the list stays inside a short, narrow window.
 
-use gpui::{Bounds, Pixels, px};
+use gpui::{Pixels, px};
 
+use super::kit::{bounds, drawn};
 use super::*;
 use crate::op_center::OpCenter;
 use crate::shell::{OpOutcome, OpProgress};
 
 /// A name too long for the list, so the title has to be shortened.
 const LONG_NAME: &str = "ClassifiedArchitectureReview-final-draft-2026-11-25.docx";
-
-fn bounds(cx: &mut VisualTestContext, selector: &str) -> Bounds<Pixels> {
-    let selector: &'static str = selector.to_owned().leak();
-    cx.debug_bounds(selector)
-        .unwrap_or_else(|| panic!("{selector} should be drawn"))
-}
-
-fn drawn(cx: &mut VisualTestContext, selector: &str) -> bool {
-    let selector: &'static str = selector.to_owned().leak();
-    cx.debug_bounds(selector).is_some()
-}
 
 /// The same position, give or take rounding to device pixels.
 fn near(a: Pixels, b: Pixels) -> bool {
@@ -71,6 +61,38 @@ fn open_list(cx: &mut VisualTestContext, view: &Entity<Explorer>) {
         view.update(cx, |v, _| v.ops_list.is_open()),
         "the list is open"
     );
+}
+
+/// #2821: a page with a title row of its own has the button too, as soon as a job starts: a copy
+/// can be paused or cancelled from there as from a folder.
+#[gpui::test]
+fn the_button_is_on_the_pages_too(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
+    let (_ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+    for page in ["Home", "the Recycle Bin", "Settings"] {
+        match page {
+            "Home" => open_home(cx, false),
+            "Settings" => click_drawn(cx, "open-settings"),
+            _ => open_recycle(cx),
+        }
+        cx.run_until_parked();
+        assert!(!drawn(cx, "op-center"), "{page}: no job yet");
+        let (id, _progress) =
+            cx.update(|_, cx| OpCenter::begin(cx, "op.copy", Some((LONG_NAME.to_owned(), 4))));
+        cx.run_until_parked();
+        let button = bounds(cx, "op-center");
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(drawn(cx, "op-center-panel"), "{page}: the list opens");
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        cx.update(|_, cx| {
+            OpCenter::finish::<String>(cx, id, "op.copy", &Ok(OpOutcome::Done));
+            OpCenter::clear_finished(cx);
+        });
+        cx.run_until_parked();
+    }
 }
 
 /// A copy that took a while is said to be done in a status line, which a screen reader reads

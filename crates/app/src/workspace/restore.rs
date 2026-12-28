@@ -46,8 +46,13 @@ impl Workspace {
             .read(cx)
             .display_path()
             .map(Path::to_path_buf);
-        // The folder asked for is open already: no second tab of it, except for one that was left
-        // showing a search there, or the shelf's list.
+        let on_page = (
+            self.tab_has_home(self.active),
+            self.tab_page(self.active, cx),
+        );
+        // The folder or page asked for is open already: no second tab of it, except for one that
+        // was left showing a search there. A page is the same over any folder, and a tab on a page
+        // isn't one on the folder under it (#2604).
         let mut session = session.clone();
         // The tab open now, when it stands for a tab of the session's workspace.
         let mut kept_in_workspace = None;
@@ -56,9 +61,9 @@ impl Workspace {
         if let Some(path) = showing
             && let Some(ix) = session.tabs.iter().position(|t| {
                 t.panes.len() == 1
-                    && t.panes[0] == path
+                    && (t.home, t.page) == on_page
+                    && (on_page != (false, None) || t.panes[0] == path)
                     && t.searches.is_empty()
-                    && t.page != Some(crate::settings::SessionPage::Shelf)
             })
         {
             let saved = session.tabs.remove(ix);

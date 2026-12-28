@@ -6,11 +6,11 @@
 //! The page itself is in `recycle_bin.rs`; this handles open/close, the top bar, and yielding on navigation.
 
 use gpui::{AnyElement, App, ClickEvent, Context, Entity, Subscription, Window, div, prelude::*};
-use rust_i18n::t;
 use std::sync::Arc;
 
 use super::Workspace;
 use crate::assets::Icon;
+use crate::explorer::Explorer;
 use crate::page_filter::FilterPage as _;
 use crate::recycle_bin::{RecycleBin, RecycleEvent};
 use crate::settings::SettingsStore;
@@ -124,6 +124,27 @@ impl Workspace {
     pub(super) fn recycle_focus(&self, cx: &App) -> Option<gpui::FocusHandle> {
         use gpui::Focusable as _;
         self.pages.recycle.as_ref().map(|p| p.view.focus_handle(cx))
+    }
+
+    /// The list that draws the menu of the page's items.
+    pub(super) fn recycle_menu_list(&self, cx: &App) -> Option<Entity<Explorer>> {
+        self.pages.recycle.as_ref()?.view.read(cx).menu_list()
+    }
+
+    /// Whether the keyboard is in the command bar of the page the active tab shows (#1042).
+    pub(super) fn recycle_bar_held(&self, window: &Window, cx: &App) -> bool {
+        let page = self.pages.recycle.as_ref();
+        page.is_some_and(|p| self.shows(&p.owner) && p.view.read(cx).bar_held(window))
+    }
+
+    /// Puts the keyboard in that command bar; whether the active tab shows the page.
+    pub(super) fn focus_recycle_bar(&self, window: &mut Window, cx: &mut App) -> bool {
+        let shown = self.pages.recycle.as_ref().filter(|p| self.shows(&p.owner));
+        let Some(page) = shown else {
+            return false;
+        };
+        page.view.update(cx, |bin, cx| bin.focus_bar(window, cx));
+        true
     }
 
     /// Whether the page has notices of its own up.
@@ -277,7 +298,7 @@ impl Workspace {
                 .children(Self::page_lead(cx))
                 .children(middle)
                 .when(!pinned, |d| d.child(pin()))
-                .children(Self::page_caption(window, cx))
+                .children(self.page_caption(window, cx))
         });
         Some(
             div()

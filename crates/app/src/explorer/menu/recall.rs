@@ -29,12 +29,9 @@
 //! there again.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rust_i18n::t;
-
-use super::windows_menu::{entry_pin, find_pinned_as, shell_rows_mut};
+use super::windows_menu::{entry_pin, find_pinned_as, no_others, shell_rows_mut};
 use super::{ContextMenu, MenuCommand, MenuEntry, MenuItem, placeholder, text_row};
 use crate::media::MenuIcon;
 use crate::menu_names;
@@ -173,7 +170,7 @@ impl Recall {
                 submenu,
                 enabled,
                 access: access.filter(|access| as_is || access.at.is_none()),
-                icon: icon.as_ref().map(|icon| Arc::clone(icon.original())),
+                icon: icon.clone(),
                 apart,
             })
         })
@@ -371,7 +368,7 @@ impl Recall {
             rows.remove(0);
         }
         if rows.is_empty() {
-            rows.push(placeholder(t!("menu.no_more_options")));
+            rows.push(no_others());
         }
         went
     }
@@ -428,7 +425,7 @@ fn as_it_was(ix: usize, place: &Place) -> MenuEntry {
     let Place::Row(row) = place else {
         return MenuEntry::Separator;
     };
-    let icon = row.icon.clone().map(MenuIcon::new);
+    let icon = row.icon.clone();
     let pin = Some(row.text.clone());
     if row.submenu {
         return MenuEntry::Submenu {
@@ -520,7 +517,7 @@ impl ContextMenu {
         let marks = [
             (several, "|several"),
             (self.extended, "|shift"),
-            (self.by_window, "|place"),
+            (self.run_by.is_outside(), "|place"),
         ];
         for (_, mark) in marks.iter().filter(|(on, _)| *on) {
             kind.push_str(mark);

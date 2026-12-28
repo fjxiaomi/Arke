@@ -35,8 +35,14 @@ mod live_tests;
 pub mod mtp;
 pub mod redirect;
 pub mod routing;
+#[cfg(not(target_family = "wasm"))]
 mod rsa_key;
+#[cfg(not(target_family = "wasm"))]
 mod sftp;
+#[cfg(target_family = "wasm")]
+mod sftp_web;
+#[cfg(target_family = "wasm")]
+use sftp_web as sftp;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 #[cfg(any(test, feature = "test-support"))]
@@ -48,6 +54,8 @@ pub mod testing_mtp;
 #[cfg(windows)]
 pub mod wpd;
 
+/// The encodings [`Remotes::set_name_encoding`] takes.
+pub use encoding_rs::Encoding;
 pub use error::{HostKey, RemoteError, RemoteResult};
 pub use hub::{NoProgress, Remotes, RemotesConfig, TransferSink};
 pub use routing::RoutingFs;

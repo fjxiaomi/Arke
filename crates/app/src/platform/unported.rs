@@ -54,6 +54,16 @@ impl VirtualDrop {
         match self {}
     }
 
+    /// Whether the files are written into `dest` itself.
+    pub(crate) fn goes_straight_in(&self, _dest: &Path) -> bool {
+        match *self {}
+    }
+
+    /// Writes the files straight into `dest`.
+    pub(crate) fn extract_into(self, _dest: &Path, _progress: &OpProgress) -> Extraction {
+        match self {}
+    }
+
     /// What tells the files' program how the drop or paste went.
     pub(crate) fn feedback(&mut self) -> Option<Feedback> {
         match *self {}

@@ -29,7 +29,6 @@ use gpui::{
     App, ClickEvent, Context, FocusHandle, KeyBinding, KeyDownEvent, KeyUpEvent, SharedString,
     Window, actions, anchored, deferred, point, prelude::*, px,
 };
-use rust_i18n::t;
 
 use super::Explorer;
 use super::bin_ask;
@@ -771,7 +770,7 @@ impl Explorer {
             if dialog.wait == AdminWait::Asking {
                 dialog.wait = AdminWait::Approving;
                 let op = dialog.op.clone();
-                self.run_elevated(op, None, Vec::new(), cx);
+                self.run_elevated(op, None, super::ops::Names::Ask(Vec::new()), cx);
             }
             cx.notify();
             return;

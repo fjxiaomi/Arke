@@ -120,18 +120,9 @@ fn copy_cut_paste_through_clipboard(cx: &mut TestAppContext) {
     wait_shell("cut", || shell.clipboard().is_some_and(|c| c.cut));
     // The clipboard is written on its own thread; the faded marks follow once it reports back.
     let names: Vec<Arc<str>> = ["b.txt", "c.txt"].map(Arc::from).to_vec();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        cx.run_until_parked();
-        if view.update(cx, |v, cx| v.cut_flags(&names, cx)) == [false, true] {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for the cut marks"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait(cx, "the cut marks", |cx| {
+        view.update(cx, |v, cx| v.cut_flags(&names, cx)) == [false, true]
+    });
     cx.simulate_keystrokes("alt-right");
     wait_until(cx, &view, "to b", loaded(r"C:\b"));
     cx.simulate_keystrokes("ctrl-v");
@@ -275,6 +266,52 @@ fn paste_shortcut_makes_shortcuts_to_the_files_on_the_clipboard(cx: &mut TestApp
     assert!(shell.clipboard().is_some(), "still cut");
 }
 
+/// Of two items cut, one can't be moved: it alone is still cut, so pasting again moves it instead
+/// of failing on the one that is gone (#2703).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn what_a_paste_could_not_move_stays_cut(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\a", vec![file("a.txt", 1), file("b.exe", 1)]);
+    fs.insert_dir(r"C:\b", Vec::new());
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\a");
+    wait_until(cx, &view, "load", loaded(r"C:\a"));
+    cx.simulate_keystrokes("ctrl-a ctrl-x");
+    wait_shell_in(cx, "cut", || shell.clipboard().is_some());
+    cx.run_until_parked();
+    let marks = |cx: &mut VisualTestContext| {
+        let names = [Arc::from("a.txt"), Arc::from("b.exe")];
+        view.update(cx, |v, cx| v.cut_flags_in(Path::new(r"C:\a"), &names, cx))
+    };
+    assert_eq!(marks(cx), [true, true]);
+    let running = PathBuf::from(r"C:\a\b.exe");
+    shell.deny_settled.lock().push(running.clone());
+    let gate = {
+        let (open, gate) = flume::bounded(1);
+        *shell.op_gate.lock() = Some(gate);
+        open
+    };
+    view.update(cx, |v, cx| {
+        v.navigate(PathBuf::from(r"C:\b"), NavKind::New, cx);
+    });
+    wait_until(cx, &view, "there", loaded(r"C:\b"));
+    cx.simulate_keystrokes("ctrl-v");
+    wait_shell_in(cx, "under way", || !shell.settled.lock().is_empty());
+    fs.remove(Path::new(r"C:\a"), "a.txt");
+    gate.send(()).unwrap();
+    wait_until(cx, &view, "refused", |v| v.running.count() == 0);
+    cx.run_until_parked();
+    assert_eq!(
+        shell.clipboard(),
+        Some(ClipboardFiles {
+            paths: vec![running],
+            cut: true,
+        })
+    );
+    assert_eq!(marks(cx), [false, true], "drawn as cut still");
+}
+
 /// A folder isn't pasted into itself or a folder inside it, cut or copied, as a drop there isn't
 /// offered: nothing is handed to the copy engine, the error says why, and what was cut is still
 /// on the clipboard for another folder.
@@ -354,18 +391,9 @@ fn copied_items_flash_and_cut_items_fade_in_the_parent_column(cx: &mut TestAppCo
 
     cx.simulate_keystrokes("down ctrl-x");
     wait_shell("cut", || shell.clipboard().is_some_and(|c| c.cut));
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        cx.run_until_parked();
-        if view.update(cx, |v, cx| v.cut_flags(&names, cx)) == [false, false, true] {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for the cut marks"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait(cx, "the cut marks", |cx| {
+        view.update(cx, |v, cx| v.cut_flags(&names, cx)) == [false, false, true]
+    });
 
     // The column view, in the folder beside them: the parent column lists them, still faded.
     cx.dispatch_action(crate::explorer::ViewColumns);
@@ -1185,6 +1213,31 @@ fn shortcut_names_follow_windows_and_never_overwrite() {
             .starts_with("D "),
         "{drive:?}"
     );
+}
+
+/// File Explorer's settings name shortcuts (#2736): no suffix, or a template of one's own.
+#[test]
+fn shortcut_names_follow_explorers_settings() {
+    let usual = |name: &str| format!("{name} - Shortcut");
+    let label = |link: Option<&[u8]>, template: Option<&str>| {
+        crate::shell::shortcut_label("notes.txt", link, template, usual)
+    };
+    assert_eq!(label(None, None), "notes.txt - Shortcut");
+    // Explorer's own count of the shortcuts made, not the setting turned off.
+    assert_eq!(label(Some(&[0x1e, 0, 0, 0]), None), "notes.txt - Shortcut");
+    assert_eq!(label(Some(&[0, 0, 0, 0]), None), "notes.txt");
+    assert_eq!(label(None, Some("\"%s.lnk\"")), "notes.txt");
+    assert_eq!(
+        label(Some(&[0, 0, 0, 0]), Some("Link to %s.LNK")),
+        "Link to notes.txt"
+    );
+    for unusable in ["", "%s", "shortcut.lnk", r"a\%s.lnk", "%s %d.lnk"] {
+        assert_eq!(
+            label(None, Some(unusable)),
+            "notes.txt - Shortcut",
+            "{unusable:?}"
+        );
+    }
 }
 
 /// "Move to new folder": creates a uniquely named folder, moves the selection into it, then starts

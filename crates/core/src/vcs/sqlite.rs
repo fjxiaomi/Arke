@@ -74,6 +74,22 @@ mod library {
     }
 }
 
+/// A browser has no SQLite.
+#[cfg(not(any(windows, unix)))]
+mod library {
+    pub(super) struct Library;
+
+    impl Library {
+        pub(super) fn load() -> Option<Self> {
+            None
+        }
+
+        pub(super) fn find(&self, _name: &std::ffi::CStr) -> Option<*const ()> {
+            None
+        }
+    }
+}
+
 macro_rules! api {
     ($($field:ident: fn($($arg:ty),*) -> $ret:ty = $symbol:literal;)*) => {
         /// SQLite 稳定 C 接口的函数指针。

@@ -423,7 +423,11 @@ impl Link {
 
     /// The next message from the source's thread on `from`. Cancel ends the wait, and interrupts
     /// the call the thread is making.
-    fn wait_for<T>(&self, from: &flume::Receiver<T>, cancel: &AtomicBool) -> Result<T, Stop> {
+    fn wait_for<T: 'static>(
+        &self,
+        from: &flume::Receiver<T>,
+        cancel: &AtomicBool,
+    ) -> Result<T, Stop> {
         loop {
             match from.try_recv() {
                 Ok(message) => return Ok(message),

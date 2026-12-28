@@ -21,8 +21,8 @@
 //!
 //! Stored in its own file, `%APPDATA%\Arke\folder_views.json`, next to `settings.json` rather than
 //! inside it:
-//! - it can hold up to [`MAX_FOLDERS`] entries; inside `settings.json` they would bury the settings a
-//!   person might want to read or edit by hand;
+//! - every folder with a view of its own is in it, however many (#2879); inside `settings.json` they
+//!   would bury the settings a person might want to read or edit by hand;
 //! - `SettingsStore::update` clones, compares and rewrites the whole settings file on every change,
 //!   and a view is recorded far more often than a setting is changed;
 //! - the entries are this computer's paths, so they don't belong in a settings backup: keeping them
@@ -31,10 +31,11 @@
 //!
 //! Like the settings, the file is read and written on background threads only (never the UI
 //! thread): reads at startup, writes after a short pause that merges a burst of changes
-//! (`json_store.rs`).
+//! (`json_store.rs`). What is written is put together there too ([`Snapshot`]).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use arke_core::sort::{MAX_SORT_KEYS, SortColumn, SortKey};
@@ -45,10 +46,8 @@ use crate::explorer::groups::Grouping;
 use crate::explorer::{IconSize, ViewMode};
 use crate::json_store::{self, JsonFile, JsonStore, Parsed};
 use crate::prefs::FolderColumns;
-use crate::settings::{FolderOrder, SortBy};
+use crate::settings::FolderOrder;
 
-/// How many folders are remembered; the least recently used one is forgotten first.
-pub(crate) const MAX_FOLDERS: usize = 1000;
 /// A burst of changes (clicking through sort columns) becomes one write.
 const SAVE_DELAY: Duration = Duration::from_millis(500);
 /// Written into the file so a later format can tell old files apart.
@@ -111,7 +110,7 @@ struct StoredFolder {
     /// four sizes are stored by name, sizes in between (the slider) as pixels.
     #[serde(default, deserialize_with = "lenient")]
     icons: IconSize,
-    sort_by: SortBy,
+    sort_by: SortColumn,
     #[serde(default)]
     descending: bool,
     /// Secondary and tertiary sort keys; left out when there are none. Older Arke ignores it.
@@ -149,6 +148,33 @@ struct StoredFolder {
     columns: Option<StoredColumns>,
 }
 
+impl StoredFolder {
+    fn of(slot: &Slot) -> Self {
+        let view = &slot.view;
+        Self {
+            path: slot.path.to_path_buf(),
+            view: view.view,
+            icons: view.icons,
+            sort_by: view.column,
+            descending: !view.ascending,
+            then_by: view
+                .then
+                .iter()
+                .flatten()
+                .map(|k| StoredKey::from_key(*k))
+                .collect(),
+            subfolders: slot.subfolders,
+            group: view.picked.group.map(StoredGroup::from_grouping),
+            folders: view.picked.folders,
+            columns: view
+                .picked
+                .columns
+                .as_ref()
+                .map(StoredColumns::from_columns),
+        }
+    }
+}
+
 /// A grouping as stored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredGroup {
@@ -156,7 +182,7 @@ struct StoredGroup {
     on: bool,
     /// Left out: by the sort's column.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    by: Option<SortBy>,
+    by: Option<SortColumn>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     folders_own: bool,
 }
@@ -165,7 +191,7 @@ impl StoredGroup {
     fn from_grouping(g: Grouping) -> Self {
         Self {
             on: g.on,
-            by: g.by.map(SortBy::from_column),
+            by: g.by,
             folders_own: g.folders_own,
         }
     }
@@ -173,7 +199,7 @@ impl StoredGroup {
     fn grouping(&self) -> Grouping {
         Grouping {
             on: self.on,
-            by: self.by.map(SortBy::column),
+            by: self.by,
             folders_own: self.folders_own,
         }
     }
@@ -227,7 +253,7 @@ where
 /// A further sort key as stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredKey {
-    sort_by: SortBy,
+    sort_by: SortColumn,
     #[serde(default)]
     descending: bool,
 }
@@ -235,14 +261,14 @@ struct StoredKey {
 impl StoredKey {
     const fn from_key(key: SortKey) -> Self {
         Self {
-            sort_by: SortBy::from_column(key.column),
+            sort_by: key.column,
             descending: !key.ascending,
         }
     }
 
     const fn key(self) -> SortKey {
         SortKey {
-            column: self.sort_by.column(),
+            column: self.sort_by,
             ascending: !self.descending,
         }
     }
@@ -267,45 +293,52 @@ fn then_keys(primary: SortColumn, stored: &[StoredKey]) -> [Option<SortKey>; MAX
 
 /// The file: most recently used folder first.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub(crate) struct StoredFile {
+struct StoredFile {
     version: u32,
     folders: Vec<StoredFolder>,
 }
 
+#[derive(Clone)]
 struct Slot {
     /// The path as last recorded, for the file
-    path: PathBuf,
+    path: Arc<Path>,
     view: FolderView,
     /// "Also apply to subfolders": the folders inside that have no view of their own take this one
     subfolders: bool,
-    /// Logical clock of the last use; the smallest is evicted first
+    /// Logical clock of the last use
     used: u64,
 }
 
-/// The remembered views themselves, without GPUI or files: lookup, recording and the
-/// least-recently-used cap.
+/// The remembered folders as they were, to be written: cheap to take on the UI thread, and made
+/// into the file's contents on the thread that writes it. The one used last comes first, as an
+/// Arke before 0.15.1 reads only the first 1000.
+pub(crate) struct Snapshot(Vec<Slot>);
+
+impl Snapshot {
+    fn to_file(&self) -> StoredFile {
+        let mut slots: Vec<&Slot> = self.0.iter().collect();
+        slots.sort_by_key(|s| std::cmp::Reverse(s.used));
+        StoredFile {
+            version: FILE_VERSION,
+            folders: slots.into_iter().map(StoredFolder::of).collect(),
+        }
+    }
+}
+
+impl Serialize for Snapshot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_file().serialize(serializer)
+    }
+}
+
+/// The remembered views themselves, without GPUI or files: lookup and recording.
+#[derive(Default)]
 pub(crate) struct FolderViews {
     slots: HashMap<String, Slot>,
     clock: u64,
-    cap: usize,
-}
-
-impl Default for FolderViews {
-    fn default() -> Self {
-        Self::with_cap(MAX_FOLDERS)
-    }
 }
 
 impl FolderViews {
-    /// An empty memory that keeps at most `cap` folders.
-    pub(crate) fn with_cap(cap: usize) -> Self {
-        Self {
-            slots: HashMap::new(),
-            clock: 0,
-            cap: cap.max(1),
-        }
-    }
-
     pub(crate) fn len(&self) -> usize {
         self.slots.len()
     }
@@ -320,8 +353,7 @@ impl FolderViews {
         self.clock
     }
 
-    /// The remembered view for `path`, counting this as a use (so folders that are opened often
-    /// aren't the ones forgotten).
+    /// The remembered view for `path`, counting this as a use.
     #[cfg(test)]
     pub(crate) fn get(&mut self, path: &Path) -> Option<FolderView> {
         let now = self.tick();
@@ -332,9 +364,8 @@ impl FolderViews {
 
     /// How `path` is to be shown: its own remembered view, or that of the nearest folder above it
     /// with "Also apply to subfolders" checked (see the module's rule). `None`: as the defaults in
-    /// Settings say. Counts as a use of the folder the view comes from, so one that only its
-    /// subfolders are opened of isn't forgotten. String work over the path's few ancestors; the
-    /// file system isn't asked.
+    /// Settings say. Counts as a use of the folder the view comes from. String work over the path's
+    /// few ancestors; the file system isn't asked.
     pub(crate) fn resolve(&mut self, path: &Path) -> Option<FolderView> {
         let now = self.tick();
         for (depth, dir) in path.ancestors().enumerate() {
@@ -371,110 +402,74 @@ impl FolderViews {
         self.slots.get(&folder_key(path)).map(|s| s.view)
     }
 
-    /// Remember `view` for `path`, whether it applies to its subfolders staying as it was; past
-    /// the cap, the least recently used folder is forgotten.
+    /// Remember `view` for `path`, whether it applies to its subfolders staying as it was.
     pub(crate) fn insert(&mut self, path: &Path, view: FolderView) {
+        self.put(path.into(), view, None);
+    }
+
+    /// [`Self::insert`], with whether it applies to its subfolders where that is given.
+    fn put(&mut self, path: Arc<Path>, view: FolderView, subfolders: Option<bool>) {
         let used = self.tick();
-        let key = folder_key(path);
-        let subfolders = self.slots.get(&key).is_some_and(|slot| slot.subfolders);
+        let key = folder_key(&path);
+        let subfolders =
+            subfolders.unwrap_or_else(|| self.slots.get(&key).is_some_and(|slot| slot.subfolders));
         self.slots.insert(
             key,
             Slot {
-                path: path.to_path_buf(),
+                path,
                 view,
                 subfolders,
                 used,
             },
         );
-        while self.slots.len() > self.cap {
-            let Some(oldest) = self
-                .slots
-                .iter()
-                .min_by_key(|(_, s)| s.used)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            self.slots.remove(&oldest);
-        }
     }
 
     pub(crate) fn clear(&mut self) {
         self.slots.clear();
     }
 
-    /// Folders from most to least recently used.
-    fn by_recency(&self) -> Vec<&Slot> {
-        let mut slots: Vec<&Slot> = self.slots.values().collect();
-        slots.sort_by_key(|s| std::cmp::Reverse(s.used));
-        slots
+    fn snapshot(&self) -> Snapshot {
+        Snapshot(self.slots.values().cloned().collect())
     }
 
+    #[cfg(test)]
     fn to_file(&self) -> StoredFile {
-        StoredFile {
-            version: FILE_VERSION,
-            folders: self
-                .by_recency()
-                .into_iter()
-                .map(|s| StoredFolder {
-                    path: s.path.clone(),
-                    view: s.view.view,
-                    icons: s.view.icons,
-                    sort_by: SortBy::from_column(s.view.column),
-                    descending: !s.view.ascending,
-                    then_by: s
-                        .view
-                        .then
-                        .iter()
-                        .flatten()
-                        .map(|k| StoredKey::from_key(*k))
-                        .collect(),
-                    subfolders: s.subfolders,
-                    group: s.view.picked.group.map(StoredGroup::from_grouping),
-                    folders: s.view.picked.folders,
-                    columns: s
-                        .view
-                        .picked
-                        .columns
-                        .as_ref()
-                        .map(StoredColumns::from_columns),
-                })
-                .collect(),
-        }
+        self.snapshot().to_file()
     }
 
     /// Rebuild from the file's list (most recent first). A folder listed twice (the file was
     /// edited by hand) keeps its first, most recent, entry.
-    fn from_folders(folders: Vec<StoredFolder>, cap: usize) -> Self {
-        let mut out = Self::with_cap(cap);
+    fn from_folders(folders: Vec<StoredFolder>) -> Self {
+        let mut out = Self::default();
+        out.slots.reserve(folders.len());
         for folder in folders.into_iter().rev() {
-            out.insert(
-                &folder.path,
+            out.put(
+                folder.path.into(),
                 FolderView {
                     view: folder.view,
                     icons: folder.icons,
-                    column: folder.sort_by.column(),
+                    column: folder.sort_by,
                     ascending: !folder.descending,
-                    then: then_keys(folder.sort_by.column(), &folder.then_by),
+                    then: then_keys(folder.sort_by, &folder.then_by),
                     picked: Picked {
                         group: folder.group.as_ref().map(StoredGroup::grouping),
                         folders: folder.folders,
                         columns: folder.columns.as_ref().map(StoredColumns::columns),
                     },
                 },
+                Some(folder.subfolders),
             );
-            out.set_for_subfolders(&folder.path, folder.subfolders);
         }
         out
     }
 
     /// Lay `newer` (recorded before the file finished loading) over what was loaded.
     fn merge_newer(&mut self, newer: &Self) {
-        for slot in newer.by_recency().into_iter().rev() {
-            self.insert(&slot.path, slot.view);
-            if slot.subfolders {
-                self.set_for_subfolders(&slot.path, true);
-            }
+        let mut slots: Vec<&Slot> = newer.slots.values().collect();
+        slots.sort_by_key(|slot| slot.used);
+        for slot in slots {
+            let checked = slot.subfolders.then_some(true);
+            self.put(Arc::clone(&slot.path), slot.view, checked);
         }
     }
 }
@@ -496,7 +491,7 @@ pub(crate) fn default_path() -> Option<PathBuf> {
 /// The app-wide memory. Tabs look up and record through it; it saves itself.
 pub(crate) struct FolderViewStore {
     views: FolderViews,
-    file: JsonFile<StoredFile>,
+    file: JsonFile<Snapshot>,
     /// Bumped by [`Self::clear`], so tabs showing a remembered view go back to the defaults
     resets: u64,
 }
@@ -512,22 +507,22 @@ impl JsonStore for FolderViewStore {
     /// up: the views are applied once they arrive.
     const BEFORE_WINDOW: bool = true;
     type Read = FolderViews;
-    type Written = StoredFile;
+    type Written = Snapshot;
 
     fn parse(mut file: serde_json::Map<String, serde_json::Value>) -> Parsed<FolderViews> {
         let folders = json_store::entries(&mut file, "folders");
         Parsed {
-            value: FolderViews::from_folders(folders.value, MAX_FOLDERS),
+            value: FolderViews::from_folders(folders.value),
             whole: folders.whole,
         }
     }
 
-    fn file(&mut self) -> &mut JsonFile<StoredFile> {
+    fn file(&mut self) -> &mut JsonFile<Snapshot> {
         &mut self.file
     }
 
-    fn to_write(&self) -> StoredFile {
-        self.views.to_file()
+    fn to_write(&self) -> Snapshot {
+        self.views.snapshot()
     }
 
     /// Anything recorded in the meantime is newer and wins; a reset in the meantime means the user
@@ -581,8 +576,8 @@ impl FolderViewStore {
     }
 
     /// How `path` is to be shown, its own view or that of a folder above it that applies to it
-    /// ([`FolderViews::resolve`]; a use for the least-recently-used order). The new order is only
-    /// kept in memory until the next save: opening a folder alone doesn't write the file.
+    /// ([`FolderViews::resolve`]; a use, for the order in the file). The new order is only kept in
+    /// memory until the next save: opening a folder alone doesn't write the file.
     pub(crate) fn resolve(&mut self, path: &Path) -> Option<FolderView> {
         self.views.resolve(path)
     }
@@ -688,34 +683,27 @@ mod tests {
         assert!(views.is_empty());
     }
 
-    /// Past the cap the least recently used folder goes; looking a folder up counts as a use.
+    /// #2879: none is forgotten, and all come back from the file, the one used last at its top.
     #[test]
-    fn evicts_the_least_recently_used_folder() {
-        let p = |n: usize| PathBuf::from(format!(r"C:\f{n}"));
-        let mut views = FolderViews::with_cap(3);
-        for n in 0..3 {
+    fn every_folder_stays_however_many_there_are() {
+        let p = |n: usize| PathBuf::from(format!("/f{n}"));
+        let mut views = FolderViews::default();
+        for n in 0..3000 {
             views.insert(&p(n), icons());
         }
-        // f0 is the oldest record but was just opened: f1 is the one forgotten
         assert!(views.get(&p(0)).is_some());
-        views.insert(&p(3), icons());
-        assert_eq!(views.len(), 3);
-        assert!(views.peek(&p(1)).is_none());
-        for n in [0, 2, 3] {
-            assert!(views.peek(&p(n)).is_some(), "f{n}");
+        let file = views.to_file();
+        assert_eq!(file.folders[0].path, p(0));
+        assert_eq!(file.folders[1].path, p(2999));
+        let back = FolderViews::from_folders(file.folders);
+        assert_eq!(back.len(), 3000);
+        for n in [0, 1, 1500, 2999] {
+            assert!(back.peek(&p(n)).is_some(), "f{n}");
         }
-        // The full-size cap holds too
-        let mut big = FolderViews::default();
-        for n in 0..=MAX_FOLDERS {
-            big.insert(&p(n), icons());
-        }
-        assert_eq!(big.len(), MAX_FOLDERS);
-        assert!(big.peek(&p(0)).is_none());
-        assert!(big.peek(&p(MAX_FOLDERS)).is_some());
     }
 
     /// The file lists folders most recent first, keeps the path as recorded, and comes back with
-    /// the same order (so eviction after a restart still drops the right folder).
+    /// the same order.
     #[test]
     #[cfg_attr(not(windows), ignore = "Windows folder names ignore case")]
     fn file_round_trip_keeps_order_and_paths() {
@@ -742,11 +730,6 @@ mod tests {
             back.get(Path::new(r"d:\music\")),
             Some(fv(ViewMode::Columns, SortColumn::Modified, false))
         );
-        // Order survived: with room for one more, the oldest (C:\Old) is the one evicted
-        let mut tight = FolderViews::from_folders(parse(text.as_bytes(), &path).unwrap(), 2);
-        tight.insert(Path::new(r"E:\new"), icons());
-        assert!(tight.peek(Path::new(r"C:\Old")).is_none());
-        assert!(tight.peek(Path::new(r"D:\Music")).is_some());
 
         // No file yet: empty
         std::fs::remove_file(&path).unwrap();
@@ -772,15 +755,14 @@ mod tests {
         let text = serde_json::to_string(&views.to_file()).unwrap();
         assert_eq!(text.matches("then_by").count(), 1, "{text}");
         assert!(text.contains(r#""sort_by":"attributes""#), "{text}");
-        let mut back =
-            FolderViews::from_folders(parse(text.as_bytes(), Path::new("x")).unwrap(), 9);
+        let mut back = FolderViews::from_folders(parse(text.as_bytes(), Path::new("x")).unwrap());
         assert_eq!(back.get(Path::new(r"C:\multi")), Some(multi));
         assert_eq!(back.get(Path::new(r"C:\plain")), Some(icons()));
 
         let edited = br#"{"folders": [{"path": "C:\\e", "view": "details", "sort_by": "name",
             "then_by": [{"sort_by": "name"}, {"sort_by": "size"}, {"sort_by": "size"},
                         {"sort_by": "type", "descending": true}, {"sort_by": "modified"}]}]}"#;
-        let mut views = FolderViews::from_folders(parse(edited, Path::new("x")).unwrap(), 9);
+        let mut views = FolderViews::from_folders(parse(edited, Path::new("x")).unwrap());
         let view = views.get(Path::new(r"C:\e")).unwrap();
         assert_eq!(
             view.then,
@@ -812,7 +794,7 @@ mod tests {
                 {"path": "C:\\c", "view": "columns", "sort_by": "type"}
             ]}"#,
         );
-        let mut views = FolderViews::from_folders(parse(&bytes, path).unwrap(), MAX_FOLDERS);
+        let mut views = FolderViews::from_folders(parse(&bytes, path).unwrap());
         assert_eq!(views.len(), 2);
         assert_eq!(
             views.get(Path::new(r"C:\a")),
@@ -840,7 +822,7 @@ mod tests {
         views.insert(Path::new(r"C:\pics"), small);
         let json = serde_json::to_vec(&views.to_file()).unwrap();
         let path = Path::new("folder_views.json");
-        let mut back = FolderViews::from_folders(parse(&json, path).unwrap(), MAX_FOLDERS);
+        let mut back = FolderViews::from_folders(parse(&json, path).unwrap());
         assert_eq!(back.get(Path::new(r"C:\pics")), Some(small));
         let old = br#"{"version": 1, "folders": [
             {"path": "C:\\a", "view": "icons", "sort_by": "name"},
@@ -848,7 +830,7 @@ mod tests {
             {"path": "C:\\c", "view": "icons", "icons": "extra_large", "sort_by": "name"},
             {"path": "C:\\d", "view": "icons", "icons": 132, "sort_by": "name"}
         ]}"#;
-        let mut views = FolderViews::from_folders(parse(old, path).unwrap(), MAX_FOLDERS);
+        let mut views = FolderViews::from_folders(parse(old, path).unwrap());
         assert_eq!(
             views.get(Path::new(r"C:\a")).map(|v| v.icons),
             Some(IconSize::LARGE)
@@ -875,7 +857,7 @@ mod tests {
         views.insert(Path::new(r"C:\pics"), between);
         let json = serde_json::to_vec(&views.to_file()).unwrap();
         assert!(String::from_utf8_lossy(&json).contains(r#""icons":132"#));
-        let mut back = FolderViews::from_folders(parse(&json, path).unwrap(), MAX_FOLDERS);
+        let mut back = FolderViews::from_folders(parse(&json, path).unwrap());
         assert_eq!(back.get(Path::new(r"C:\pics")), Some(between));
     }
 
@@ -964,7 +946,7 @@ mod tests {
         let text = serde_json::to_string(&views.to_file()).unwrap();
         assert_eq!(text.matches(r#""subfolders":true"#).count(), 1, "{text}");
         assert_eq!(text.matches("subfolders").count(), 1, "{text}");
-        let mut back = FolderViews::from_folders(parse(text.as_bytes(), path).unwrap(), 9);
+        let mut back = FolderViews::from_folders(parse(text.as_bytes(), path).unwrap());
         assert_eq!(back.resolve(Path::new(r"C:\tree\in")), Some(icons()));
         assert_eq!(back.resolve(Path::new(r"C:\plain\in")), None);
 
@@ -972,7 +954,7 @@ mod tests {
             {"path": "C:\\old", "view": "icons", "sort_by": "name"},
             {"path": "C:\\odd", "view": "icons", "sort_by": "name", "subfolders": "yes"}
         ]}"#;
-        let mut views = FolderViews::from_folders(parse(old, path).unwrap(), 9);
+        let mut views = FolderViews::from_folders(parse(old, path).unwrap());
         assert_eq!(
             views.len(),
             2,
@@ -991,19 +973,16 @@ mod tests {
         assert_eq!(back.resolve(Path::new(r"C:\tree\in")), Some(details));
     }
 
-    /// A checked folder whose subfolders are opened isn't the one forgotten, though it isn't
-    /// opened itself.
+    /// A folder whose subfolders are opened counts as used, though it isn't opened itself.
     #[test]
-    fn opening_a_subfolder_keeps_the_folder_it_follows() {
-        let mut views = FolderViews::with_cap(2);
+    fn opening_a_subfolder_uses_the_folder_it_follows() {
+        let mut views = FolderViews::default();
         let tree = Path::new("/tree");
         views.insert(tree, icons());
         views.set_for_subfolders(tree, true);
         views.insert(Path::new("/one"), icons());
         assert!(views.resolve(Path::new("/tree/in")).is_some());
-        views.insert(Path::new("/two"), icons());
-        assert!(views.peek(tree).is_some());
-        assert!(views.peek(Path::new("/one")).is_none());
+        assert_eq!(views.to_file().folders[0].path, tree);
     }
 
     /// Grouping, folder order and columns survive the file, are left out when not set, and one
@@ -1031,8 +1010,7 @@ mod tests {
         let text = serde_json::to_string(&views.to_file()).unwrap();
         assert_eq!(text.matches("\"group\"").count(), 1, "{text}");
         assert!(text.contains(r#""folders":"always_first""#), "{text}");
-        let mut back =
-            FolderViews::from_folders(parse(text.as_bytes(), Path::new("x")).unwrap(), 9);
+        let mut back = FolderViews::from_folders(parse(text.as_bytes(), Path::new("x")).unwrap());
         assert_eq!(back.get(Path::new(r"C:\set")), Some(set));
         assert_eq!(back.get(Path::new(r"C:\plain")), Some(icons()));
         let shown = back
@@ -1046,7 +1024,7 @@ mod tests {
         let odd = br#"{"folders": [{"path": "C:\\o", "view": "details", "sort_by": "name",
             "group": {"on": true, "by": "hologram"}, "folders": "sideways",
             "columns": {"shown": ["size", "nonsense"], "widths": {"size": 90}}}]}"#;
-        let mut views = FolderViews::from_folders(parse(odd, Path::new("x")).unwrap(), 9);
+        let mut views = FolderViews::from_folders(parse(odd, Path::new("x")).unwrap());
         let view = views.get(Path::new(r"C:\o")).unwrap();
         assert_eq!(
             view.picked.group, None,

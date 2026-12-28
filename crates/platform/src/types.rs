@@ -121,6 +121,11 @@ impl Access {
     pub fn matches(self, typed: char) -> bool {
         self.key.to_lowercase().eq(typed.to_lowercase())
     }
+
+    /// Whether it can be `label`'s: a key read back from a file may be of another text.
+    pub fn fits(self, label: &str) -> bool {
+        (self.at).is_none_or(|at| at < label.len() && label.is_char_boundary(at))
+    }
 }
 
 /// A program that has an item open, from the Restart Manager (`windows/inuse.rs`).

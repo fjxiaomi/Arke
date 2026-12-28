@@ -201,6 +201,19 @@ impl russh_sftp::server::Handler for Sftp {
         Ok(ok(id))
     }
 
+    async fn setstat(
+        &mut self,
+        id: u32,
+        path: String,
+        attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        if attrs.mtime.is_some() {
+            let time = attrs.modified().map_err(|e| code(&e))?;
+            arke_core::fs::set_modified(&self.local(&path), time).map_err(|e| code(&e))?;
+        }
+        Ok(ok(id))
+    }
+
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
         Ok(Attrs {
             id,

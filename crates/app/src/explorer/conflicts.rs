@@ -657,7 +657,7 @@ pub(crate) fn settle_with_user(
 /// the job's card says so meanwhile. Asked in another window when the tab is gone. `None` when the
 /// job was cancelled in the operation center, the dialog went away unanswered, or nobody is left
 /// to ask. Background thread.
-pub(super) fn ask_user<T>(
+pub(super) fn ask_user<T: 'static>(
     ask: &flume::Sender<AppEvent>,
     question: AppEvent,
     answer: &flume::Receiver<T>,

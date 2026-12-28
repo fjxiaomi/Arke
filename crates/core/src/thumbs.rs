@@ -266,6 +266,34 @@ pub fn decode_photo_with(
     max_side: u32,
     fallback: Option<u16>,
 ) -> Result<Photo, DecodeError> {
+    decode_sized(bytes, &|_, _| max_side, fallback)
+}
+
+/// A picture that is to cover `area` (width and height in pixels), cut off where it is longer:
+/// upright, the first frame of an animation, and no larger than that takes. Never enlarged.
+pub fn decode_cover(bytes: &[u8], area: (u32, u32)) -> Result<Thumbnail, DecodeError> {
+    decode_sized(bytes, &|w, h| cover_side((w, h), area), None).map(|photo| photo.image)
+}
+
+/// The longest side of a picture of `size` made just large enough to cover `area`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "at most the picture's own side"
+)]
+fn cover_side(size: (u32, u32), area: (u32, u32)) -> u32 {
+    let share = |of: u32, side: u32| f64::from(of) / f64::from(side.max(1));
+    let scale = share(area.0, size.0).max(share(area.1, size.1)).min(1.);
+    (f64::from(size.0.max(size.1)) * scale).ceil().max(1.) as u32
+}
+
+/// [`decode_photo_with`], its longest side at most what `side` makes of the upright picture's width
+/// and height.
+fn decode_sized(
+    bytes: &[u8],
+    side: &dyn Fn(u32, u32) -> u32,
+    fallback: Option<u16>,
+) -> Result<Photo, DecodeError> {
     let patched = cur_as_ico(bytes);
     let bytes: &[u8] = &patched;
     let mut reader = ImageReader::new(Cursor::new(bytes))
@@ -298,6 +326,7 @@ pub fn decode_photo_with(
     } else {
         (raw_width, raw_height)
     };
+    let max_side = side(width, height);
     let scaled = (format == Some(ImageFormat::Jpeg)
         && (raw_width > max_side || raw_height > max_side))
         .then(|| jpeg_scaled(bytes, raw_width, raw_height, max_side))
@@ -646,13 +675,13 @@ pub fn design_thumbnail(
 }
 
 /// A camera raw file's own preview (#333) as a photo for the preview pane and Quick Look: the
-/// JPEG it carries ([`crate::raw`]), fitted within `max_side` and turned as the raw file says,
+/// picture it carries ([`crate::raw`]), fitted within `max_side` and turned as the raw file says,
 /// with the raw file's size and capture info where it gives them. Reads only the file's start
 /// and the preview itself. `None` when it carries none this can show. Background thread.
 pub fn raw_photo(fs: &dyn crate::Fs, path: &std::path::Path, max_side: u32) -> Option<Photo> {
     let mut file = fs.open(path).ok()?;
     let preview = crate::raw::embedded_preview(&mut *file)?;
-    let mut photo = decode_photo_with(&preview.jpeg, max_side, preview.orientation).ok()?;
+    let mut photo = decode_photo_with(&preview.picture, max_side, preview.orientation).ok()?;
     let sideways = matches!(preview.orientation, Some(5..=8));
     if let Some((w, h)) = preview.size {
         (photo.width, photo.height) = if sideways { (h, w) } else { (w, h) };
@@ -776,6 +805,26 @@ mod tests {
             height: side,
             rgba: rgba.repeat((side * side) as usize),
         }
+    }
+
+    #[test]
+    fn a_picture_that_covers_an_area_is_no_larger_than_that() {
+        // Wider and taller than the area, the same shape, one side already short, all smaller.
+        for (size, area, longest) in [
+            ((6000, 3000), (1920, 1080), 2160),
+            ((3000, 6000), (1920, 1080), 3840),
+            ((3840, 2160), (1920, 1080), 1920),
+            ((10_000, 900), (1920, 1080), 10_000),
+            ((40, 20), (1920, 1080), 40),
+        ] {
+            assert_eq!(cover_side(size, area), longest, "{size:?} over {area:?}");
+        }
+        let mut png = Cursor::new(Vec::new());
+        RgbaImage::from_pixel(400, 100, Rgba([9, 9, 9, 255]))
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let picture = decode_cover(&png.into_inner(), (60, 50)).unwrap();
+        assert_eq!((picture.width, picture.height), (200, 50));
     }
 
     #[test]
@@ -1138,6 +1187,23 @@ mod tests {
         assert!(
             raw_thumbnail(fs.as_ref(), std::path::Path::new(r"C:\shots\none.nef"), 96).is_none()
         );
+    }
+
+    /// #2980: a converted DNG whose only preview is a small uncompressed copy shows that one, in
+    /// its colours and upright.
+    #[test]
+    fn a_dng_without_a_jpeg_shows_its_small_uncompressed_copy() {
+        let fs = crate::fake::FakeFs::new();
+        // Red on the left, blue on the right.
+        let row = [[250, 10, 20], [10, 20, 250]].concat();
+        let raw = crate::raw::fixtures::converted_dng(6, (2, 3), &row.repeat(3), 3, None);
+        let path = std::path::Path::new(r"C:\shots\a.dng");
+        fs.set_content(path, raw);
+        let photo = raw_photo(fs.as_ref(), path, 120).unwrap();
+        assert_eq!((photo.image.width, photo.image.height), (3, 2), "upright");
+        let pixels = photo.image.rgba.as_chunks::<4>().0;
+        assert_eq!(pixels[0], [250, 10, 20, 255], "what was left is on top");
+        assert_eq!(pixels[5], [10, 20, 250, 255]);
     }
 
     /// A design file's embedded JPEG decodes like any thumbnail; Photoshop 4's has red and blue

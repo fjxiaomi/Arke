@@ -1509,6 +1509,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn last_key_down_repeated(&self) -> bool {
         false
     }
+    /// Arke: whether text handed over now was made by letting go of Alt after keys of the number
+    /// pad (Alt+0233 on Windows).
+    fn text_is_alt_code(&self) -> bool {
+        false
+    }
     fn start_window_move(&self) {}
     fn can_start_external_drag(&self) -> bool {
         false

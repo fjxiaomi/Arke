@@ -30,7 +30,6 @@ use std::path::{Path, PathBuf};
 use arke_core::failure::FailReason;
 use arke_core::format::format_count;
 use gpui::Context;
-use rust_i18n::t;
 
 use super::Explorer;
 use crate::op_center::{AdminAsk, AdminPhase, OpCenter};
@@ -45,10 +44,13 @@ pub(crate) fn no_room(folder: &Path) -> std::io::Error {
 }
 
 /// What can run again as administrator after `op` failed with `error`: the items refused with
-/// "access denied" (a folder when something inside it was), or the whole operation when it was
-/// refused before it started. `None` when nothing was refused for lack of permission: an item in
-/// use, gone or with a path too long fails the same way as administrator. Whether the places are
-/// ones elevation can help with is `Shell::can_elevate`'s to say.
+/// "access denied" (for a delete, a folder when something inside it was), or the whole operation
+/// when it was refused before it started. An item refused inside a folder being copied or moved is
+/// not in it: running the folder again would make a second copy of all that did arrive (#2698), so
+/// only what was refused runs again, where it was going (`ops::denied_rerun`). `None` when nothing
+/// was refused for lack of permission: an item in use, gone or with a path too long fails the same
+/// way as administrator. Whether the places are ones elevation can help with is
+/// `Shell::can_elevate`'s to say.
 pub(crate) fn elevation_of(op: &FileOp, error: &ShellError) -> Option<FileOp> {
     use arke_core::failure::{from_hresult, from_io};
     let denied: Vec<&Path> = match error {
@@ -63,12 +65,14 @@ pub(crate) fn elevation_of(op: &FileOp, error: &ShellError) -> Option<FileOp> {
         ShellError::Io(e) => return (from_io(e) == FailReason::AccessDenied).then(|| op.clone()),
         _ => return None,
     };
-    roots_with(op, &denied)
+    let inside = !matches!(op, FileOp::Copy { .. } | FileOp::Move { .. });
+    roots_with(op, &denied, inside)
 }
 
-/// The part of `op` on the items `failed` names: each by itself, inside it, or (a copy or move)
-/// where it was going; or by name alone, when the engine gave no path. `None` when none is.
-fn roots_with(op: &FileOp, failed: &[&Path]) -> Option<FileOp> {
+/// The part of `op` on the items `failed` names: each by itself, `inside` it when that counts, or
+/// (a copy or move) where it was going; or by name alone, when the engine gave no path. `None`
+/// when none is.
+fn roots_with(op: &FileOp, failed: &[&Path], inside: bool) -> Option<FileOp> {
     if failed.is_empty() {
         return None;
     }
@@ -76,7 +80,7 @@ fn roots_with(op: &FileOp, failed: &[&Path]) -> Option<FileOp> {
     // A failure reported by name alone (the engine gave no path) still finds its item.
     let hit = |path: &Path| {
         denied.iter().any(|d| {
-            arke_core::path::is_within(d, path)
+            (arke_core::path::is_within(d, path) && (inside || arke_core::path::is_within(path, d)))
                 || (d.parent().is_none_or(|p| p.as_os_str().is_empty())
                     && path
                         .file_name()
@@ -134,7 +138,7 @@ pub(crate) fn failed_items(op: &FileOp, error: &ShellError) -> usize {
     match error {
         ShellError::Items { failed } | ShellError::Stopped { failed, .. } => {
             let paths: Vec<&Path> = failed.iter().map(|f| f.path.as_path()).collect();
-            roots_with(op, &paths).map_or(0, |part| crate::op_center::item_count(&part))
+            roots_with(op, &paths, true).map_or(0, |part| crate::op_center::item_count(&part))
         }
         _ => crate::op_center::item_count(op),
     }
@@ -249,9 +253,14 @@ impl Explorer {
     /// decision; names the user settled before Continue, still as they were, aren't asked again.
     pub(crate) fn continue_admin(&mut self, job: u64, cx: &mut Context<Self>) {
         if let Some(run) = OpCenter::continue_admin(cx, job) {
-            match run.pack {
-                Some(pack) => self.pack_as_admin(job, run.progress, pack, cx),
-                None => self.run_elevated(run.op, Some((job, run.progress)), run.answers, cx),
+            if let Some(pack) = run.pack {
+                self.pack_as_admin(job, run.progress, pack, cx);
+            } else {
+                let settled = match run.placed {
+                    Some(placed) => super::ops::Names::Placed(placed),
+                    None => super::ops::Names::Ask(run.answers),
+                };
+                self.run_elevated(run.op, Some((job, run.progress)), settled, cx);
             }
         }
         cx.notify();
@@ -261,7 +270,7 @@ impl Explorer {
     /// does: settling names, the engine's run).
     #[cfg(test)]
     pub(crate) fn run_elevated_for_test(&mut self, op: FileOp, cx: &mut Context<Self>) {
-        self.run_elevated(op, None, Vec::new(), cx);
+        self.run_elevated(op, None, super::ops::Names::Ask(Vec::new()), cx);
     }
 }
 
@@ -282,7 +291,8 @@ mod tests {
     }
 
     /// Only items refused for lack of permission run again as administrator: a copy keeps the
-    /// sources that were refused (by themselves, inside them, or where they were going), a delete
+    /// sources that were refused (by themselves or where they were going, not for something inside
+    /// them: that runs again alone, #2698), a delete
     /// the selected items holding a refused path. Items in use, gone or with a path too long
     /// aren't offered: permission doesn't fix them.
     #[test]
@@ -295,13 +305,25 @@ mod tests {
         let error = ShellError::Items {
             failed: vec![
                 failure(r"C:\s\a.txt", FailReason::AccessDenied),
-                failure(r"C:\Program Files\X\b\inner.dll", FailReason::AccessDenied),
+                failure(r"C:\Program Files\X\b", FailReason::AccessDenied),
                 failure(r"C:\s\c.txt", FailReason::InUse),
             ],
         };
         assert_eq!(
             elevation_of(&op, &error),
             Some(copy(&[r"C:\s\a.txt", r"C:\s\b"], r"C:\Program Files\X"))
+        );
+        let inside = ShellError::Items {
+            failed: vec![
+                failure(r"C:\Program Files\X\b\inner.dll", FailReason::AccessDenied),
+                failure(r"C:\s\b\deep\locked", FailReason::AccessDenied),
+            ],
+        };
+        assert_eq!(elevation_of(&op, &inside), None);
+        assert_eq!(
+            failed_items(&op, &inside),
+            1,
+            "the card still counts the folder"
         );
         let delete = FileOp::Delete {
             paths: vec![PathBuf::from(r"C:\.cache"), PathBuf::from(r"C:\other")],

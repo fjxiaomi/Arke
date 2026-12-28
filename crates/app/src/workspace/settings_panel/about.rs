@@ -9,7 +9,6 @@
 use std::borrow::Cow;
 
 use gpui::{AnyElement, ClickEvent, Context, Entity, Focusable as _, Window, div, prelude::*};
-use rust_i18n::t;
 
 use super::rows::{card, readable, set, sub_row_from, switch, text_button, under_title};
 use super::{Page, SettingsEvent, SettingsPanel};
@@ -63,25 +62,7 @@ pub(super) fn update(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElemen
 pub(super) fn update_route(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
     let page = p.panel;
     let focused = page.route_input.focus_handle(cx).is_focused(p.window);
-    // With an icon like the other rows of the group (the update card's own copy has none).
-    div()
-        .min_h(super::rows::card_min_h())
-        .px(theme::s_16())
-        .py(theme::s_12())
-        .flex()
-        .items_center()
-        .gap(theme::s_16())
-        .child(super::rows::row_icon(Icon::Globe, theme::text_muted()))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(super::super::update_page::route_row(
-                    &p.s.update_route,
-                    (&page.route_input, focused),
-                )),
-        )
-        .into_any_element()
+    super::super::update_page::route_row(&p.s.update_route, (&page.route_input, focused))
 }
 
 /// Where the rows under the update card start: in line with what it shows open, with its title

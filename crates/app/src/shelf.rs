@@ -29,8 +29,6 @@ use crate::settings::SettingsStore;
 
 /// A burst of changes becomes one write.
 const SAVE_DELAY: Duration = Duration::from_millis(400);
-/// Most items kept; adding past this drops the oldest.
-pub(crate) const MAX_ITEMS: usize = 2000;
 /// Written into the file so a later format can tell old files apart.
 const FILE_VERSION: u32 = 1;
 
@@ -40,9 +38,23 @@ pub(crate) struct ShelfItem {
     pub(crate) path: PathBuf,
     #[serde(default)]
     pub(crate) is_dir: bool,
+    /// [`folder_key`] of the path, made once: every change to the shelf compares all of them.
+    #[serde(skip)]
+    key: Arc<str>,
     /// Gone from its folder at the last check (not stored)
     #[serde(skip)]
     pub(crate) missing: bool,
+}
+
+impl ShelfItem {
+    pub(crate) fn new(path: PathBuf, is_dir: bool) -> Self {
+        Self {
+            key: folder_key(&path).into(),
+            path,
+            is_dir,
+            missing: false,
+        }
+    }
 }
 
 /// The items themselves, without GPUI or files.
@@ -66,27 +78,23 @@ impl Shelf {
 
     fn position(&self, path: &Path) -> Option<usize> {
         let key = folder_key(path);
-        self.items.iter().position(|i| folder_key(&i.path) == key)
+        self.items.iter().position(|i| *i.key == *key)
     }
 
     /// Adds items in order, skipping ones already there (same path in any case or spelling).
-    /// Returns how many were new. Past [`MAX_ITEMS`] the oldest go.
+    /// Returns how many were new.
     pub(crate) fn add(&mut self, paths: impl IntoIterator<Item = (PathBuf, bool)>) -> usize {
-        let mut seen: HashSet<String> = self.items.iter().map(|i| folder_key(&i.path)).collect();
-        let mut added = 0;
-        for (path, is_dir) in paths {
-            if seen.insert(folder_key(&path)) {
-                self.items.push(ShelfItem {
-                    path,
-                    is_dir,
-                    missing: false,
-                });
-                added += 1;
-            }
-        }
-        let over = self.items.len().saturating_sub(MAX_ITEMS);
-        self.items.drain(..over);
-        added
+        let items = paths.into_iter();
+        self.append(items.map(|(path, is_dir)| ShelfItem::new(path, is_dir)))
+    }
+
+    fn append(&mut self, items: impl IntoIterator<Item = ShelfItem>) -> usize {
+        let mut seen: HashSet<Arc<str>> = self.items.iter().map(|i| Arc::clone(&i.key)).collect();
+        let before = self.items.len();
+        let new = items.into_iter();
+        self.items
+            .extend(new.filter(|item| seen.insert(Arc::clone(&item.key))));
+        self.items.len() - before
     }
 
     /// Removes one item. Returns whether it was there.
@@ -102,7 +110,7 @@ impl Shelf {
     fn remove_all(&mut self, paths: &[PathBuf]) -> usize {
         let keys: HashSet<String> = paths.iter().map(|p| folder_key(p)).collect();
         let before = self.items.len();
-        self.items.retain(|i| !keys.contains(&folder_key(&i.path)));
+        self.items.retain(|i| !keys.contains(&*i.key));
         before - self.items.len()
     }
 
@@ -123,19 +131,19 @@ impl Shelf {
     /// the checking thread) and what was found. Items in `moved` (moved out of the shelf) that are
     /// gone now leave it. Returns whether anything changed that is stored in the file.
     ///
-    /// Runs on the UI thread, so each item's key is made once: looking items up one by one made
+    /// Runs on the UI thread, so no item's key is made here: looking items up one by one made
     /// every other item's key again, which took half a second with a full shelf (#1648).
     fn apply_check(&mut self, found: &[(String, Found)], moved: &HashSet<String>) -> bool {
-        let index: HashMap<String, usize> = self
+        let index: HashMap<Arc<str>, usize> = self
             .items
             .iter()
             .enumerate()
-            .map(|(ix, item)| (folder_key(&item.path), ix))
+            .map(|(ix, item)| (Arc::clone(&item.key), ix))
             .collect();
         let mut leaves = vec![false; self.items.len()];
         let mut stored_changed = false;
         for (key, state) in found {
-            let Some(&ix) = index.get(key) else {
+            let Some(&ix) = index.get(key.as_str()) else {
                 continue;
             };
             if leaves[ix] {
@@ -164,9 +172,8 @@ impl Shelf {
     /// Puts what the file holds before what was added since the start, but for the items taken
     /// off meanwhile (`removed`, by key).
     fn put_behind(&mut self, mut file: Self, removed: &HashSet<String>) {
-        file.items
-            .retain(|i| !removed.contains(&folder_key(&i.path)));
-        file.add(self.items.drain(..).map(|i| (i.path, i.is_dir)));
+        file.items.retain(|i| !removed.contains(&*i.key));
+        file.append(self.items.drain(..));
         *self = file;
     }
 }
@@ -351,7 +358,7 @@ impl ShelfStore {
             return;
         }
         if !self.file.is_loaded() {
-            let shown = self.shelf.items.iter().map(|i| folder_key(&i.path));
+            let shown = self.shelf.items.iter().map(|i| i.key.to_string());
             self.removed.extend(shown);
         }
         self.shelf.clear();
@@ -361,14 +368,10 @@ impl ShelfStore {
     /// These items are being moved somewhere; once the move is done (and they're gone from the
     /// old place) they leave the shelf.
     pub(crate) fn note_moving(&mut self, paths: &[PathBuf]) {
-        let held: HashSet<String> = self
-            .shelf
-            .items
-            .iter()
-            .map(|i| folder_key(&i.path))
-            .collect();
+        let held: HashSet<&str> = self.shelf.items.iter().map(|i| &*i.key).collect();
         let moving = paths.iter().map(|p| folder_key(p));
-        self.moving.extend(moving.filter(|key| held.contains(key)));
+        self.moving
+            .extend(moving.filter(|key| held.contains(key.as_str())));
     }
 
     /// Items renamed, or below a folder that was, stay on the shelf under their new path, which
@@ -381,8 +384,7 @@ impl ShelfStore {
         let mut followed = false;
         for item in &mut self.shelf.items {
             if let Some(path) = rebased(&item.path) {
-                item.path = path;
-                item.missing = false;
+                *item = ShelfItem::new(path, item.is_dir);
                 followed = true;
             }
         }
@@ -398,14 +400,13 @@ impl ShelfStore {
             return;
         }
         let paths: Vec<PathBuf> = self.shelf.items.iter().map(|i| i.path.clone()).collect();
-        let (tx, rx) = flume::bounded(1);
-        crate::explorer::spawn_thread("shelf-check", move || {
+        let looked = crate::ask::on_thread("shelf-check", move || {
             // The keys are made here too: they are string work, which the UI thread has no need
             // to do for every item (#1648).
-            let _ = tx.send(look_for(paths, &*fs));
+            look_for(paths, &*fs)
         });
         self.check_task = Some(cx.spawn(async move |this, cx| {
-            let Ok(found) = rx.recv_async().await else {
+            let Some(found) = looked.await else {
                 return;
             };
             let _ = this.update(cx, |store, cx| {
@@ -508,12 +509,14 @@ mod tests {
         assert!(shelf.is_empty());
     }
 
+    /// None is dropped for another: they came off the shelf without a word (#2879).
     #[test]
-    fn keeps_at_most_the_newest_items() {
+    fn every_item_stays_however_many_there_are() {
         let mut shelf = Shelf::default();
-        shelf.add((0..MAX_ITEMS + 5).map(|n| (p(&format!(r"C:\f{n}")), false)));
-        assert_eq!(shelf.len(), MAX_ITEMS);
-        assert_eq!(shelf.items()[0].path, p(r"C:\f5"));
+        shelf.add((0..5000).map(|n| (p(&format!("/f{n}")), false)));
+        assert_eq!(shelf.add([(p("/one more"), false)]), 1);
+        assert_eq!(shelf.len(), 5001);
+        assert_eq!(shelf.items()[0].path, p("/f0"));
     }
 
     #[test]
@@ -559,7 +562,7 @@ mod tests {
     /// looked its place up by making the keys of the others again. The work has to grow with the
     /// items, not with their square.
     #[test]
-    fn applying_a_check_makes_each_key_a_few_times_only() {
+    fn applying_a_check_makes_no_keys() {
         const COUNT: usize = 300;
         let mut shelf = Shelf::default();
         shelf.add((0..COUNT).map(|n| (p(&format!(r"C:\f{n}")), false)));
@@ -569,7 +572,7 @@ mod tests {
         crate::folder_views::KEY_CALLS.with(|calls| calls.set(0));
         shelf.apply_check(&found, &HashSet::new());
         let made = crate::folder_views::KEY_CALLS.with(std::cell::Cell::get);
-        assert!(made <= 4 * COUNT, "{made} keys for {COUNT} items");
+        assert_eq!(made, 0, "the items have theirs");
         assert!(shelf.items()[0].is_dir && !shelf.items()[1].is_dir);
     }
 

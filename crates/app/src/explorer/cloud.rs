@@ -7,7 +7,8 @@
 //!
 //! - Read on a background thread once the listing completes, and again when it changes (the sync
 //!   client updates attributes as files finish, which the watcher reports), at most every
-//!   [`RESCAN_GAP`].
+//!   [`RESCAN_GAP`]. Only the rows on screen and near it are asked about, the others as they are
+//!   scrolled to ([`Explorer::cloud_rows_shown`]).
 //! - Only local folders; network locations are skipped like thumbnails.
 //! - Results are cached per folder, so going back shows the last states at once while rereading.
 //! - Folders the Cloud Files API places inside a sync root are remembered as cloud folders even
@@ -29,7 +30,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arke_core::Gen;
-use arke_core::entry::{CloudSync, Entry, EntryKind, unsynced_by_attributes};
+use arke_core::entry::{CloudSync, Entry, EntryKind, holds_placeholders};
 use gpui::{Context, Task, Window};
 
 use super::{AppEvent, Explorer, spawn_thread};
@@ -45,8 +46,6 @@ const RESCAN_GAP: Duration = Duration::from_millis(500);
 const PENDING_POLL: Duration = Duration::from_secs(3);
 /// Folders whose last states are kept for going back.
 const CACHED_FOLDERS: usize = 32;
-/// Sync root folders remembered by this tab.
-const KNOWN_ROOTS: usize = 256;
 
 /// The sync client's states of one folder's items, by name; an item without one is in sync.
 pub(super) type States = Arc<HashMap<Arc<str>, CloudSync>>;
@@ -77,9 +76,61 @@ pub(crate) struct CloudStates {
     /// or the list not ready (waiting for it).
     hints_merged: u32,
     hints_waiting: u32,
-    /// What the last scan of the current folder found, before items still uploading are added.
+    /// The last scan found the current folder inside a sync root.
+    sync_root: bool,
+    /// While a scan is about to start: the rows drawn meanwhile, to ask about.
+    drawn: Option<Vec<Row>>,
+    /// Rows asked about since the current folder last changed.
+    asked: HashSet<Arc<str>>,
+    /// What the scans of the current folder found, before items still uploading are added.
     scanned: States,
     reads: ProviderReads,
+}
+
+/// A row the Cloud Files API may be asked about.
+struct Row {
+    name: Arc<str>,
+    /// Listed as a plain item ([`Entry::is_plain_item`]), not as a local placeholder.
+    plain: bool,
+}
+
+/// The rows a scan asked about ([`AppEvent::CloudScan`]).
+pub(crate) struct ScannedRows {
+    asked: Vec<Arc<str>>,
+    /// The folder was new or had changed.
+    whole: bool,
+}
+
+/// The rows worth asking about among `drawn` of `entries` and up to `around` rows on either side.
+fn rows_in(
+    entries: &[Entry],
+    drawn: &std::ops::Range<usize>,
+    around: usize,
+) -> impl Iterator<Item = Row> {
+    let end = drawn.end.saturating_add(around).min(entries.len());
+    let start = drawn.start.saturating_sub(around).min(end);
+    entries
+        .get(start..end)
+        .unwrap_or_default()
+        .iter()
+        .filter(|e| e.wants_sync_check() || e.is_plain_item())
+        .map(|e| Row {
+            name: Arc::clone(&e.name),
+            plain: e.is_plain_item(),
+        })
+}
+
+/// `before` with what `scan` found of the rows it `asked` about.
+fn with_scanned(before: &States, asked: &[Arc<str>], scan: CloudScan) -> States {
+    let mut states = (**before).clone();
+    for name in asked {
+        states.remove(name);
+    }
+    let not_synced = scan.not_synced.into_iter();
+    states.extend(not_synced.map(|name| (name, CloudSync::NotSynced)));
+    let syncing = scan.syncing.into_iter();
+    states.extend(syncing.map(|name| (name, CloudSync::Syncing)));
+    Arc::new(states)
 }
 
 /// An item of the current folder and whether it is a folder.
@@ -98,8 +149,9 @@ struct ProviderReads {
     asked: HashSet<Arc<str>>,
     /// Read as still uploading (the flag: a folder).
     pending: HashMap<Arc<str>, bool>,
-    /// Folders read as holding something online-only.
-    online: HashSet<Arc<str>>,
+    /// What was read of the others that their attributes don't tell: a folder that holds
+    /// something online-only, an item left out of the sync.
+    told: HashMap<Arc<str>, CloudSync>,
     /// A read is running; one at a time.
     inflight: bool,
     /// Asked for while one ran.
@@ -167,13 +219,13 @@ impl ProviderReads {
         let found: HashMap<&Arc<str>, CloudSync> = found.iter().map(|(n, s)| (n, *s)).collect();
         for (name, folder) in checked {
             self.pending.remove(name);
-            self.online.remove(name);
+            self.told.remove(name);
             match found.get(name) {
                 Some(CloudSync::Syncing) => {
                     self.pending.insert(Arc::clone(name), *folder);
                 }
-                Some(CloudSync::OnlineOnly) => {
-                    self.online.insert(Arc::clone(name));
+                Some(state @ (CloudSync::OnlineOnly | CloudSync::Excluded)) => {
+                    self.told.insert(Arc::clone(name), *state);
                 }
                 Some(CloudSync::NotSynced) | None => {}
             }
@@ -187,15 +239,15 @@ impl ProviderReads {
 }
 
 /// `scanned` states plus what was `read` of single items: the ones still uploading show as
-/// syncing, folders holding something online-only as online-only.
+/// syncing, the rest as they were read ([`ProviderReads::told`]).
 fn with_read(scanned: &States, read: &ProviderReads) -> States {
-    if read.pending.is_empty() && read.online.is_empty() {
+    if read.pending.is_empty() && read.told.is_empty() {
         return Arc::clone(scanned);
     }
     let mut states = (**scanned).clone();
-    let online = read.online.iter().map(|n| (n, CloudSync::OnlineOnly));
+    let told = read.told.iter().map(|(n, sync)| (n, *sync));
     let pending = read.pending.keys().map(|n| (n, CloudSync::Syncing));
-    states.extend(online.chain(pending).map(|(n, sync)| (Arc::clone(n), sync)));
+    states.extend(told.chain(pending).map(|(n, sync)| (Arc::clone(n), sync)));
     Arc::new(states)
 }
 
@@ -375,7 +427,8 @@ impl CloudStates {
 
     /// Whether `path` is inside a folder found to be in a sync root.
     pub(crate) fn detected(&self, path: &Path) -> bool {
-        !self.roots.is_empty() && self.roots.iter().any(|root| path.starts_with(root))
+        // Up from the path, so it costs the same however many are known.
+        !self.roots.is_empty() && path.ancestors().any(|dir| self.roots.contains(dir))
     }
 
     fn remember(&mut self, dir: &Path, states: &States) {
@@ -388,13 +441,9 @@ impl CloudStates {
     }
 
     fn note_root(&mut self, dir: &Path) {
-        if self.detected(dir) {
-            return;
+        if !self.detected(dir) {
+            self.roots.insert(dir.to_path_buf());
         }
-        if self.roots.len() >= KNOWN_ROOTS {
-            self.roots.clear();
-        }
-        self.roots.insert(dir.to_path_buf());
     }
 }
 
@@ -425,6 +474,9 @@ impl Explorer {
             self.cloud.reads = ProviderReads::default();
             self.cloud.dir = Some(model.path.clone());
             self.cloud.version = None;
+            self.cloud.sync_root = false;
+            self.cloud.drawn = None;
+            self.cloud.asked.clear();
             self.cloud.inflight = false;
             self.cloud.last_scan = None;
             self.cloud.rescan = None;
@@ -454,33 +506,45 @@ impl Explorer {
             }
             return;
         }
-        let path = model.path.clone();
-        let version = model.version;
-        let entries = Arc::clone(&model.entries);
-        self.cloud.version = Some(version);
+        self.cloud.version = Some(model.version);
         self.cloud.inflight = true;
+        // It starts once this frame is drawn, which tells the rows to ask about.
+        self.cloud.drawn = Some(Vec::new());
+        let this = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = this.update(cx, |this, _| {
+                if let Some(rows) = this.cloud.drawn.take() {
+                    this.scan_cloud_rows(rows, true);
+                }
+            });
+        });
+    }
+
+    /// Asks the Cloud Files API about `rows` of the folder shown on a background thread; `whole`
+    /// when the folder is new or changed, so that what was asked of other rows is out of date.
+    fn scan_cloud_rows(&self, rows: Vec<Row>, whole: bool) {
+        let (Some(model), Some(version)) = (self.model.as_ref(), self.cloud.version) else {
+            return;
+        };
+        let (path, entries) = (model.path.clone(), Arc::clone(&model.entries));
         let shell = Arc::clone(&self.services.shell);
         let tx = self.events_tx.clone();
         // The folder's first scan of this visit: what it holds goes in the log (#319).
         let first = self.cloud.visit_rule.due;
         spawn_thread("cloud-scan", move || {
-            let items: Vec<Arc<str>> = entries
-                .iter()
-                .filter(|e| e.wants_sync_check())
-                .map(|e| Arc::clone(&e.name))
-                .collect();
-            let mut scan = shell.cloud_scan(&path, &items);
+            let asked = rows.iter().map(|row| Arc::clone(&row.name)).collect();
+            let (plain, placeholders): (Vec<Row>, Vec<Row>) =
+                rows.into_iter().partition(|row| row.plain);
+            let names = |rows: Vec<Row>| rows.into_iter().map(|row| row.name).collect::<Vec<_>>();
+            let mut scan = shell.cloud_scan(&path, &names(placeholders));
             if scan.sync_root {
                 // What the attributes call not synced, checked with the items themselves: a
                 // placeholder can list as a plain item (#319).
-                let plain = unsynced_by_attributes(&entries);
-                let (not_synced, syncing) = if plain.is_empty() {
-                    (plain, Vec::new())
-                } else {
-                    shell.cloud_verify(&path, plain)
-                };
-                scan.not_synced = not_synced;
-                scan.syncing.extend(syncing);
+                if !plain.is_empty() && holds_placeholders(&entries) {
+                    let (not_synced, syncing) = shell.cloud_verify(&path, names(plain));
+                    scan.not_synced = not_synced;
+                    scan.syncing.extend(syncing);
+                }
                 if first {
                     let counts = CloudCounts::of(entries.iter());
                     log::info!("cloud folder {} listed: {counts}", path.display());
@@ -489,6 +553,7 @@ impl Explorer {
             let _ = tx.send(AppEvent::CloudScan {
                 dir: path,
                 version,
+                rows: ScannedRows { asked, whole },
                 scan,
             });
         });
@@ -498,6 +563,7 @@ impl Explorer {
         &mut self,
         dir: PathBuf,
         version: u64,
+        rows: ScannedRows,
         scan: CloudScan,
         cx: &mut Context<Self>,
     ) {
@@ -505,42 +571,72 @@ impl Explorer {
         if sync_root {
             self.cloud.note_root(&dir);
         }
-        let states: HashMap<Arc<str>, CloudSync> = scan
-            .syncing
-            .into_iter()
-            .map(|n| (n, CloudSync::Syncing))
-            .chain(
-                scan.not_synced
-                    .into_iter()
-                    .map(|n| (n, CloudSync::NotSynced)),
-            )
-            .collect();
-        let scanned: States = Arc::new(states);
-        let here = self.cloud.dir.as_deref() == Some(dir.as_path());
-        // What was read of single items stays until a later read says otherwise.
-        let states = if here {
-            with_read(&scanned, &self.cloud.reads)
-        } else {
-            Arc::clone(&scanned)
-        };
-        self.cloud.remember(&dir, &states);
-        if !here || self.cloud.version != Some(version) {
+        if self.cloud.dir.as_deref() != Some(dir.as_path()) || self.cloud.version != Some(version) {
             return;
         }
-        self.cloud.scanned = scanned;
-        // The drawn items are read again: an upload may have started or ended.
-        self.cloud.reads.rescan();
+        // What was asked about other rows stays until they are asked about again.
+        self.cloud.scanned = if sync_root {
+            with_scanned(&self.cloud.scanned, &rows.asked, scan)
+        } else {
+            States::default()
+        };
+        self.cloud.sync_root = sync_root;
         self.cloud.inflight = false;
-        self.cloud.last_scan = Some(Instant::now());
+        if rows.whole {
+            self.cloud.asked.clear();
+            // The drawn items are read again: an upload may have started or ended.
+            self.cloud.reads.rescan();
+            self.cloud.last_scan = Some(Instant::now());
+        }
+        self.cloud.asked.extend(rows.asked);
+        // What was read of single items stays until a later read says otherwise.
+        let states = with_read(&self.cloud.scanned, &self.cloud.reads);
+        self.cloud.remember(&dir, &states);
         if self.cloud.visit_rule.scanned(sync_root) {
             self.announce_visit(dir, cx);
         }
         if self.cloud.states != states {
             self.cloud.states = states;
         }
-        // Repaint either way: the listing may have changed again while reading.
+        // Repaint either way: the listing may have changed again while reading, or other rows may
+        // be drawn now.
         cx.notify();
-        self.reread_pending_items();
+        if rows.whole {
+            self.reread_pending_items();
+        }
+    }
+
+    /// The rows `range` of `entries` are drawn. The Cloud Files API is asked about those not asked
+    /// about since the folder last changed, and about a screen of rows either side with them, so
+    /// that they have their state when they are scrolled to: a folder of any size costs what is
+    /// looked at. Only inside a sync root, on a background thread; nothing here waits for it.
+    pub(super) fn cloud_rows_shown(
+        &mut self,
+        entries: &[Entry],
+        range: std::ops::Range<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let screen = range.len();
+        if let Some(drawn) = &mut self.cloud.drawn {
+            drawn.extend(rows_in(entries, &range, screen));
+            return;
+        }
+        if !self.cloud.sync_root || self.cloud.inflight {
+            return;
+        }
+        let asked = |row: &Row| self.cloud.asked.contains(&row.name);
+        // Half a screen before they come into view.
+        if rows_in(entries, &range, screen / 2).all(|row| asked(&row)) {
+            return;
+        }
+        let rows: Vec<Row> = rows_in(entries, &range, screen)
+            .filter(|row| !asked(row))
+            .collect();
+        self.cloud.inflight = true;
+        let this = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = this.update(cx, |this, _| this.scan_cloud_rows(rows, false));
+        });
     }
 
     /// The rows `range` of `entries` are drawn: folders among them, and files found not synced,
@@ -548,11 +644,12 @@ impl Explorer {
     /// root (#619). Nothing is read for rows scrolled past or outside one, and nothing here waits
     /// for the read.
     pub(super) fn cloud_items_shown(
-        &self,
+        &mut self,
         entries: &[Entry],
         range: std::ops::Range<usize>,
         cx: &mut Context<Self>,
     ) {
+        self.cloud_rows_shown(entries, range.clone(), cx);
         if !self.current_path().is_some_and(|dir| self.in_cloud(dir)) {
             return;
         }
@@ -1156,6 +1253,59 @@ mod tests {
         Arc::new(list.iter().map(|(n, s)| (Arc::from(*n), *s)).collect())
     }
 
+    /// The Cloud Files API is asked about the rows drawn and as many either side as said, with
+    /// what each lists as; never about online-only and system items or links.
+    #[test]
+    fn rows_near_the_drawn_ones_are_asked_about() {
+        const REPARSE: u32 = 0x400;
+        let entries = [
+            file("a", REPARSE),
+            file("b", 0),
+            file("online", ONLINE_ONLY),
+            file("system", 0x6),
+            Entry::new("link", EntryKind::Link { is_dir: false }, 0, None, 0),
+            folder("c"),
+            file("d", REPARSE),
+        ];
+        let asked = |drawn: std::ops::Range<usize>, around: usize| -> Vec<(String, bool)> {
+            rows_in(&entries, &drawn, around)
+                .map(|row| (row.name.to_string(), row.plain))
+                .collect()
+        };
+        let row = |name: &str, plain: bool| (name.to_owned(), plain);
+        assert_eq!(asked(1..2, 0), [row("b", true)]);
+        assert_eq!(asked(1..2, 1), [row("a", false), row("b", true)]);
+        assert_eq!(asked(2..5, 0), []);
+        assert_eq!(asked(4..99, 1), [row("c", true), row("d", false)]);
+        assert_eq!(asked(50..60, 2), []);
+    }
+
+    /// Asking about some rows leaves what is known of the others, and replaces what was known of
+    /// those.
+    #[test]
+    fn a_scan_of_some_rows_keeps_the_others() {
+        let before = scanned(&[
+            ("busy", CloudSync::Syncing),
+            ("done now", CloudSync::Syncing),
+            ("fresh", CloudSync::NotSynced),
+        ]);
+        let scan = CloudScan {
+            sync_root: true,
+            syncing: vec![Arc::from("fresh")],
+            not_synced: vec![Arc::from("new")],
+        };
+        let asked = ["done now", "fresh", "new"].map(Arc::from);
+        let after = with_scanned(&before, &asked, scan);
+        assert_eq!(
+            after,
+            scanned(&[
+                ("busy", CloudSync::Syncing),
+                ("fresh", CloudSync::Syncing),
+                ("new", CloudSync::NotSynced),
+            ])
+        );
+    }
+
     /// Only the rows drawn are read, and each only once until the folder is scanned again.
     #[test]
     fn only_visible_items_are_read_once_per_scan() {
@@ -1281,20 +1431,23 @@ mod tests {
     }
 
     /// A folder holding something online-only shows so until a read says otherwise, and isn't
-    /// read again and again meanwhile.
+    /// read again and again meanwhile. So does one left out of the sync (#2834), also where the
+    /// scan says that it isn't synced.
     #[test]
-    fn a_folder_holding_something_online_only_shows_so() {
-        let mut reads = ProviderReads::default();
-        let folder = items(&[("docs", true)]);
-        let online = [(Arc::from("docs"), CloudSync::OnlineOnly)];
-        assert!(reads.ask(folder.clone(), false).is_some());
-        assert_eq!(reads.finished(&folder, &online), None);
-        let shown = |reads: &ProviderReads| with_read(&scanned(&[]), reads).get("docs").copied();
-        assert_eq!(shown(&reads), Some(CloudSync::OnlineOnly));
-        assert!(reads.pending_items().is_empty());
-        // All of it was downloaded since.
-        assert_eq!(reads.finished(&folder, &[]), None);
-        assert_eq!(shown(&reads), None);
+    fn what_was_read_of_a_folder_shows_until_the_next_read() {
+        for state in [CloudSync::OnlineOnly, CloudSync::Excluded] {
+            let mut reads = ProviderReads::default();
+            let folder = items(&[("docs", true)]);
+            assert!(reads.ask(folder.clone(), false).is_some());
+            assert_eq!(reads.finished(&folder, &[(Arc::from("docs"), state)]), None);
+            let scan = scanned(&[("docs", CloudSync::NotSynced)]);
+            let shown = |reads: &ProviderReads| with_read(&scan, reads).get("docs").copied();
+            assert_eq!(shown(&reads), Some(state));
+            assert!(reads.pending_items().is_empty());
+            // All of it was downloaded since, or it is synced again.
+            assert_eq!(reads.finished(&folder, &[]), None);
+            assert_eq!(shown(&reads), Some(CloudSync::NotSynced));
+        }
     }
 
     fn listed(entries: &[Entry]) -> Vec<io::Result<Entry>> {

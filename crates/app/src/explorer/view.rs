@@ -11,21 +11,20 @@
 //!
 //! Only `theme` tokens are allowed (enforced by `tests::ui_code_uses_theme_tokens`).
 
-use rust_i18n::t;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use arke_core::SortColumn;
 use gpui::{
-    AnyElement, App, Context, Global, MouseButton, MouseDownEvent, MouseUpEvent,
-    NavigationDirection, Pixels, Window, div, prelude::*, px,
+    AnyElement, Context, MouseButton, MouseDownEvent, MouseUpEvent, NavigationDirection, Pixels,
+    Window, div, prelude::*, px,
 };
 
 use super::drop_policy::Role;
 use super::fold::RowLayout;
 use super::layout;
-use super::{DropPlace, TakesDrops as _};
+use super::{ColumnList as _, DropPlace, HoverList as _, TakesDrops as _};
 use super::{Explorer, ExplorerEvent, FocusOtherPane, GoBack, GoForward, ViewMode};
 use crate::a11y::A11yExt as _;
 use crate::theme::{self, UiFont as _};
@@ -39,14 +38,11 @@ pub(super) mod list;
 mod name_text;
 mod photo_scrubber;
 mod photos;
+pub(super) mod shells;
 pub(super) mod tag_marks;
 pub(super) mod toasts;
 
 pub(crate) use photo_scrubber::ScrubberState;
-
-/// Above this many selected items their totals aren't computed (total size, the preview's
-/// summary): only the count is shown
-pub(super) const SIZE_SUM_MAX: usize = 5_000;
 
 // ───────────────────────── Shared components ─────────────────────────
 
@@ -111,6 +107,8 @@ pub(crate) struct Measured {
     pub(super) pane_width: Pixels,
     /// Details (or search results) column geometry; `None` in the grid and the column view.
     pub(super) cols: Option<layout::Columns>,
+    /// Type is behind the other columns (`type_gives_way`).
+    pub(super) type_last: bool,
     /// Sideways scroll the header was drawn at in this render (`None`: no header), to redraw it
     /// if the list clamps its own.
     pub(super) header_x: Rc<Cell<Option<Pixels>>>,
@@ -141,6 +139,7 @@ impl Measured {
             fit: layout::Fit::default(),
             pane_width: theme::scaled_px(1000.),
             cols: None,
+            type_last: false,
             header_x: Rc::default(),
             ui_scale: 1.,
             grid_cols: 1,
@@ -269,6 +268,9 @@ impl Explorer {
             .holds_name()
             .then(|| self.measured.cols.map(|c| c.name))
             .flatten();
+        if held_name.is_none() {
+            self.measured.type_last = self.type_gives_way();
+        }
         self.measured.cols = self.compute_columns(held_name);
         self.measured.header_x.set(None);
         self.poll_pending_create(cx);
@@ -289,6 +291,7 @@ impl Explorer {
         self.sync_folder_sizes(cx);
         self.sync_status_total();
         self.sync_asked_sizes();
+        self.count_selection(cx);
         self.sync_cloud_states(window, cx);
         self.sync_repository(cx);
         self.sync_version_marks(cx);
@@ -350,7 +353,7 @@ impl Render for Explorer {
                     .rounded(theme::r_paper())
                     .bg(theme::paper())
                     .shadow(theme::elev_2())
-                    .children(backdrop_layer(cx))
+                    .children(super::backdrop::layer(window, cx))
                     // Split view: the active side's paper is faintly tinted too, under its rows,
                     // beside its accent edge (D779).
                     .children((self.pane.split && self.pane.active).then(active_tint))
@@ -696,60 +699,6 @@ impl Explorer {
         list.opacity(FLOOR + (1. - FLOOR) * crate::motion::ease_out(t))
             .into_any_element()
     }
-}
-
-/// Background image covering the list paper, drawn underneath (gpui reads and decodes it in the
-/// background). None if unset.
-fn backdrop_layer(cx: &mut App) -> Option<impl IntoElement> {
-    let (path, opacity) = theme::backdrop()?;
-    // The first frame it is drawn in (again, after it was dropped): from now on it is held in
-    // memory and can be given back.
-    if !cx.has_global::<BackdropHeld>() {
-        cx.set_global(BackdropHeld);
-        crate::droppable::register(cx, "background image", drop_backdrop);
-    }
-    Some(
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .rounded(theme::r_paper())
-            .overflow_hidden()
-            .opacity(opacity)
-            .child(
-                gpui::img(path)
-                    .size_full()
-                    .object_fit(gpui::ObjectFit::Cover),
-            ),
-    )
-}
-
-/// Present while the background image is held in memory: drawn since the app started or since it
-/// was last dropped. Tells [`drop_backdrop`] there is something to free, and that asking GPUI for
-/// the image now would not start a decode nobody wants.
-struct BackdropHeld;
-
-impl Global for BackdropHeld {}
-
-/// Gives back the background image's pixels and its copies in the windows' GPU memory, once no
-/// window is left to draw it (`crate::droppable`). Open windows keep it: dropping it under them
-/// would show an empty paper until it was decoded again, and a minimized one is restored to it. The
-/// next window decodes it again.
-fn drop_backdrop(cx: &mut App, _reason: crate::droppable::Reason) {
-    if !cx.has_global::<BackdropHeld>() || !cx.windows().is_empty() {
-        return;
-    }
-    cx.remove_global::<BackdropHeld>();
-    let Some((path, _)) = theme::backdrop() else {
-        return;
-    };
-    let resource = gpui::Resource::from(path);
-    // Already loaded here (the flag above says it was drawn), so this starts nothing.
-    if let Some(Ok(image)) = cx.fetch_asset::<gpui::ImgResourceLoader>(&resource) {
-        crate::media::drop_image_later(image, cx);
-    }
-    cx.remove_asset::<gpui::ImgResourceLoader>(&resource);
 }
 
 impl Explorer {

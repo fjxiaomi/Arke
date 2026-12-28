@@ -35,7 +35,7 @@ use super::split::end_records;
 use super::{
     Adding, ArchiveError, ArchiveKind, CompressOptions, Entry, ExtractProgress, Lock, Unchangeable,
     archive_kind, byte_split, collect, disk_full, has_room, room_for, safe_relative_path,
-    total_size, zip_error, zip_method,
+    total_size, zip_method, zip_password,
 };
 use crate::path::validate_file_name;
 #[cfg(test)]
@@ -293,11 +293,9 @@ impl Original {
     /// How files that are added have to be encrypted, so that the zip's password opens them like
     /// the ones there; `None` when those aren't protected. The password is tried before anything
     /// is written.
-    fn lock<'a>(&mut self, opts: &ChangeOptions<'a>) -> Result<Option<Lock<'a>>, ArchiveError> {
+    fn lock(&mut self, opts: &ChangeOptions<'_>) -> Result<Option<Lock>, ArchiveError> {
         /// General purpose flag 6: PKWARE's own encryption, which nothing here can do.
         const STRONG: u16 = 0x0040;
-        /// Read at most this much to try a password.
-        const PROBE: u64 = 64 << 20;
         let mixed = || ArchiveError::Unchangeable {
             reason: Unchangeable::Passwords,
         };
@@ -328,19 +326,19 @@ impl Original {
         let method = zip
             .by_index_data(index)
             .map_or(0, |entry| zip_method(&entry));
-        let entry = zip
-            .by_index_decrypt(index, password.as_bytes())
-            .map_err(|source| zip_error(source, true, method))?;
-        // One wrong password in 256 passes the check at the start of an entry, but not its
-        // checksum. For a method that can't be decoded the check at the start has to do.
-        let read = io::copy(&mut entry.take(PROBE), &mut io::sink());
-        if read.is_err_and(|e| e.kind() != io::ErrorKind::Unsupported) {
-            return Err(ArchiveError::WrongPassword);
+        for password in zip_password::forms(password) {
+            match zip_password::try_whole(&mut zip, (index, method), &password) {
+                Err(ArchiveError::WrongPassword) => {}
+                Err(error) => return Err(error),
+                Ok(()) => {
+                    return Ok(Some(match mode {
+                        Some(mode) => Lock::Aes(mode, password),
+                        None => Lock::ZipCrypto(password),
+                    }));
+                }
+            }
         }
-        Ok(Some(match mode {
-            Some(mode) => Lock::Aes(mode, password),
-            None => Lock::ZipCrypto(password),
-        }))
+        Err(ArchiveError::WrongPassword)
     }
 }
 
@@ -1131,7 +1129,7 @@ fn write_error(source: io::Error) -> ArchiveError {
 
 impl Rewrite<'_> {
     /// `None`: cancelled before the end.
-    fn run(&mut self, lock: Option<Lock<'_>>) -> Result<Option<Added>, ArchiveError> {
+    fn run(&mut self, lock: Option<Lock>) -> Result<Option<Added>, ArchiveError> {
         // The records whose entries stay, by where those are in the file.
         let records = &self.old.directory.records;
         let mut kept: Vec<usize> = (0..records.len())

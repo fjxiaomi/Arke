@@ -6,13 +6,13 @@
 //! the buttons of the Tabs heading, and a tab dropped past the last.
 
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
     AnimationExt, AnyElement, App, ClickEvent, Context, Div, MouseButton, MouseDownEvent, Pixels,
-    SharedString, Stateful, Window, div, prelude::*, px, svg,
+    SharedString, Stateful, Window, canvas, div, prelude::*, px, svg,
 };
-use rust_i18n::t;
 
 use super::{Sidebar, TabRow, beside_look, here_layer, here_look};
 use crate::a11y::A11yExt as _;
@@ -59,15 +59,7 @@ impl Sidebar {
     pub(super) fn tabs_stacked(&self, below: bool) -> bool {
         let count = self.props.tabs.rows.len();
         let room = self.props.tabs.layout.borrow().list_room();
-        let pitch = theme::h_row_side() + theme::s_2();
-        let stacked = !below
-            && count >= 2
-            && room.is_some_and(|room| {
-                // The space under the last tab keeps its own least height (`tab-list-end`),
-                // which is none once the tabs scroll.
-                let list = room - Self::end_strip_least(count, Some(room));
-                list < pitch * 2. && list < pitch * count as f32
-            });
+        let stacked = !below && Self::stacks(count, room);
         if self.tabs_stacked.replace(stacked) != stacked {
             self.frame_wanted.set(true);
         }
@@ -75,6 +67,42 @@ impl Sidebar {
             self.tab_peek.set(None);
         }
         stacked
+    }
+
+    /// Whether `count` tabs are a stack in `room` (see [`Self::tabs_stacked`]).
+    fn stacks(count: usize, room: Option<Pixels>) -> bool {
+        let pitch = theme::h_row_side() + theme::s_2();
+        count >= 2
+            && room.is_some_and(|room| {
+                // The space under the last tab keeps its own least height (`tab-list-end`),
+                // which is none once the tabs scroll.
+                let list = room - Self::end_strip_least(count, Some(room));
+                list < pitch * 2. && list < pitch * count as f32
+            })
+    }
+
+    /// Drawn after the list and the space under it: the room they got just now, which is what
+    /// [`Self::tabs_stacked`] goes by in the next frame. Where that comes to something else than
+    /// what is being drawn, it asks for that frame: the places above may have changed height with
+    /// nothing else to draw after it (the layout editor closing).
+    pub(super) fn room_check(&self, stacked: bool) -> AnyElement {
+        let count = self.props.tabs.rows.len();
+        let layout = Rc::clone(&self.props.tabs.layout);
+        let least = Self::end_strip_least(count, layout.borrow().list_room());
+        canvas(
+            move |_, window, _| {
+                let room = layout.borrow().list_room();
+                if Self::stacks(count, room) != stacked
+                    || Self::end_strip_least(count, room) != least
+                {
+                    window.request_animation_frame();
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .size_0()
+        .into_any_element()
     }
 
     /// The least height of the space under the last tab (`tab-list-end`, #1631): a strip to drop
@@ -597,7 +625,6 @@ impl Sidebar {
             // In the sidebar the space under the tab is of the group too (`Self::with_gap`).
             .when(horizontal, |d| d.group(group.clone()))
             .h(row_h)
-            .when(tab.pinned, |d| d.text_size(theme::fs_13()))
             .flex()
             .flex_none()
             .items_center()
@@ -687,6 +714,7 @@ impl Sidebar {
             DraggedTab {
                 ix,
                 title: drag_title,
+                page: tab.page,
                 root: tab.root(tab.active_pane).cloned(),
             },
             move |dragged, grab, _, cx| {
@@ -708,12 +736,7 @@ impl Sidebar {
             let title = tab.titles.first().cloned().unwrap_or_default();
             // Home, Settings and Recycle Bin use their own page icon.
             let icon = if let Some(icon) = tab.page {
-                svg()
-                    .path(icon.path())
-                    .size(theme::icon())
-                    .flex_none()
-                    .text_color(theme::text_muted())
-                    .into_any_element()
+                super::page_visual(icon)
             } else {
                 let custom = self.tab_icons(tab, cx).into_iter().next().flatten();
                 Self::tab_icon(tab, 0, custom)

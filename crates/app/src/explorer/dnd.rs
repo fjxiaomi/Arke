@@ -52,7 +52,6 @@ use gpui::{
     MouseUpEvent, ParentElement, Pixels, PlatformInput, Point, Render, RenderImage, SharedString,
     StyleRefinement, Styled, WeakEntity, Window, canvas, div,
 };
-use rust_i18n::t;
 
 use super::drop_policy::{
     self as policy, Allowed, Button, Choice, Dest, DestKind, DragDefault, DropDecision, DropInput,
@@ -66,7 +65,7 @@ mod shortcut;
 mod writable;
 use crate::recycle_bin::RecycleBin;
 use crate::shell::{DragImage, DragImageRequest, RecycledItem};
-use crate::theme::{self, UiFont as _};
+use crate::theme;
 pub(crate) use hold::{hold_temp_drop, in_drop_folder, in_temp_folder, new_drop_folder, settle};
 pub(crate) use shortcut::forget as forget_shortcuts;
 use shortcut::{Lead, is_shortcut};
@@ -89,17 +88,18 @@ pub(crate) struct DraggedFiles {
     /// the path it shows, counted from the topmost. `ix` is its row there, and the drag carries
     /// that one item.
     pub(crate) level: Option<usize>,
-    /// Dragged out of the Recycle Bin page (#739): `ix` is its row there. `source` (the tab the
-    /// page is in) runs nothing for it; the page restores the items where they are let go.
+    /// Dragged out of the Recycle Bin page (#739). `source` (the tab the page is in) runs nothing
+    /// for it; the page restores the items where they are let go.
     pub(crate) recycled: Option<RecycledDrag>,
 }
 
-/// A drag of Recycle Bin items: the page and the row it started on. What it carries is read from
-/// the page when the drag starts ([`RecycledDragStart`]).
+/// A drag of Recycle Bin items: the page and the item it started on, by where it is in the bin
+/// (its row can change while the bin is read). What it carries is read from the page when the drag
+/// starts ([`RecycledDragStart`]).
 #[derive(Clone)]
 pub(crate) struct RecycledDrag {
     pub(crate) page: WeakEntity<RecycleBin>,
-    pub(crate) ix: usize,
+    pub(crate) item: Arc<str>,
 }
 
 /// The items of a Recycle Bin drag and the page they are in.
@@ -110,10 +110,10 @@ pub(crate) struct RecycledItems {
 }
 
 /// What the Recycle Bin drag in progress carries, read from the page as it started: the selection
-/// if the row dragged is in it, else that row alone. Ends with the drag ([`end_list_drag`]).
+/// if the item dragged is in it, else that item alone. Ends with the drag ([`end_list_drag`]).
 pub(crate) struct RecycledDragStart {
     page: gpui::EntityId,
-    ix: usize,
+    item: Arc<str>,
     items: Arc<Vec<RecycledItem>>,
 }
 
@@ -165,7 +165,7 @@ impl DraggedFiles {
     pub(crate) const fn from_recycled(source: WeakEntity<Explorer>, drag: RecycledDrag) -> Self {
         Self {
             source,
-            ix: drag.ix,
+            ix: 0,
             shelf: None,
             level: None,
             recycled: Some(drag),
@@ -178,10 +178,10 @@ impl DraggedFiles {
         let drag = self.recycled.as_ref()?;
         let items = match cx
             .try_global::<RecycledDragStart>()
-            .filter(|s| s.page == drag.page.entity_id() && s.ix == drag.ix)
+            .filter(|s| s.page == drag.page.entity_id() && s.item == drag.item)
         {
             Some(start) => Arc::clone(&start.items),
-            None => Arc::new(drag.page.upgrade()?.read(cx).drag_items(drag.ix)),
+            None => Arc::new(drag.page.upgrade()?.read(cx).drag_items(&drag.item)),
         };
         Some(RecycledItems {
             page: drag.page.clone(),
@@ -570,10 +570,10 @@ impl DragPreview {
         let items: Arc<Vec<RecycledItem>> = drag
             .page
             .upgrade()
-            .map_or_default(|page| Arc::new(page.read(cx).drag_items(drag.ix)));
+            .map_or_default(|page| Arc::new(page.read(cx).drag_items(&drag.item)));
         cx.set_global(RecycledDragStart {
             page: drag.page.entity_id(),
-            ix: drag.ix,
+            item: Arc::clone(&drag.item),
             items: Arc::clone(&items),
         });
         let preview = Self {
@@ -614,13 +614,11 @@ impl DragPreview {
         services: &super::Services,
         cx: &mut App,
     ) {
-        let (tx, rx) = flume::bounded(1);
         let shell = Arc::clone(&services.shell);
-        spawn_thread("drag-recycled-ids", move || {
-            let _ = tx.send(shell.recycle_drag_ids(&items));
-        });
+        let read =
+            crate::ask::on_thread("drag-recycled-ids", move || shell.recycle_drag_ids(&items));
         cx.spawn(async move |cx| {
-            let Ok(read) = rx.recv_async().await else {
+            let Some(read) = read.await else {
                 return;
             };
             cx.update(|cx| match read {
@@ -661,15 +659,16 @@ impl DragPreview {
             // Items on the disk and others in one drag: only Arke takes them.
             return;
         };
-        let (tx, rx) = flume::bounded(1);
         let listed = Arc::clone(&items);
-        spawn_thread("drag-list", move || {
-            let _ = tx.send(listed.listing().map(|_| listed.locked().cloned()));
+        let listed = crate::ask::on_thread("drag-list", move || {
+            listed.listing().map(|_| listed.locked().cloned())
         });
         cx.spawn(async move |cx| {
-            let listed = rx.recv_async().await;
+            let listed = listed.await;
             cx.update(|cx| match listed {
-                Ok(Ok(locked)) if cx.has_active_drag() && DRAG_ID.load(Ordering::Relaxed) == id => {
+                Some(Ok(locked))
+                    if cx.has_active_drag() && DRAG_ID.load(Ordering::Relaxed) == id =>
+                {
                     cx.set_global(PendingDragOut {
                         paths,
                         remote: Some(items),
@@ -680,7 +679,7 @@ impl DragPreview {
                         id,
                     });
                 }
-                Ok(Err(err)) => log::info!("remote items not listed for drag out: {err}"),
+                Some(Err(err)) => log::info!("remote items not listed for drag out: {err}"),
                 _ => {}
             });
         })
@@ -689,20 +688,19 @@ impl DragPreview {
 
     /// Builds the drag image in the background and stores it if the same drag is still active.
     fn prepare_image(job: DragImageJob, id: u64, services: &super::Services, cx: &mut App) {
-        let (tx, rx) = flume::bounded::<Option<DragImage>>(1);
         let fs = Arc::clone(&services.fs);
         let shell = Arc::clone(&services.shell);
-        spawn_thread("drag-image", move || {
+        let drawn = crate::ask::on_thread("drag-image", move || {
             let base = job.ready.or_else(|| {
                 job.decode
                     .then(|| fs.read(&job.request.path, MAX_THUMBNAIL_SOURCE).ok())
                     .flatten()
                     .and_then(|bytes| decode_thumbnail(&bytes, DRAG_THUMBNAIL).ok())
             });
-            let _ = tx.send(shell.drag_image(base, &job.request));
+            shell.drag_image(base, &job.request)
         });
         cx.spawn(async move |cx| {
-            let Ok(Some(image)) = rx.recv_async().await else {
+            let Some(Some(image)) = drawn.await else {
                 return;
             };
             cx.update(|cx| {
@@ -1066,7 +1064,7 @@ impl Render for DragPreview {
         let (action, keys) = Self::action_lines(window, cx);
         // Place the card just below-right of the cursor like Explorer, regardless of where the row
         // was grabbed.
-        let card = div()
+        let card = theme::lifted(div())
             .debug_selector(|| "drag-card".to_owned())
             .flex()
             .flex_col()
@@ -1074,9 +1072,6 @@ impl Render for DragPreview {
             .px(theme::s_12())
             .py(theme::s_6())
             .rounded(theme::r_8())
-            .bg(theme::overlay())
-            .shadow(theme::elev_float())
-            .ui_font()
             .text_size(theme::fs_14())
             .text_color(theme::text())
             .child(
@@ -2038,6 +2033,12 @@ fn moved<T: 'static>(
     let (target, dest) = place.seen(&drag, cx);
     let decision = drag.decide(target, zone, dest.as_deref(), window, cx);
     report(place, Some((zone, decision, dest.as_deref())), e, cx);
+    if drag.source == Source::External
+        && hovered_at(pos, cx).is_some_and(|answers| answers.key == place.key)
+    {
+        let may = place.tab.is_some() && drag.in_temp && can_wait(decision.op);
+        crate::platform::sys::let_drop_wait(may);
+    }
     let Some(tab) = &place.tab else {
         return;
     };
@@ -2177,6 +2178,50 @@ fn let_go_on_read(
     }
 }
 
+/// Whether a drop doing `op` can start before its program has made the files ([`wait_for_files`]).
+const fn can_wait(op: Op) -> bool {
+    matches!(op, Op::Transfer(_) | Op::Ask { .. })
+}
+
+/// `drag` let go on `dest` with files its program only makes now, as an archive manager extracts
+/// them (#2596): `coming` brings them, held, with whether they are ([`hold_temp_drop`]). What the
+/// drop does was settled as it was let go, by `decision`, wherever the tab went meanwhile.
+fn wait_for_files(
+    mut drag: FileDrag,
+    (decision, dest): (DropDecision, Option<PathBuf>),
+    coming: flume::Receiver<(Vec<PathBuf>, bool)>,
+    (runner, shown): (Entity<Explorer>, Option<Entity<Explorer>>),
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let mut waited = Waited {
+        modifiers: window.modifiers(),
+        button: drag_button(drag.source, cx),
+        at: window.mouse_position(),
+        held: false,
+        virtual_files: None,
+    };
+    log::info!("drop {} items, not made yet", drag.paths.len());
+    finish_drop(cx);
+    window
+        .spawn(cx, async move |cx| {
+            let Ok((paths, held)) = coming.recv_async().await else {
+                log::info!("the dropped files weren't made");
+                return;
+            };
+            if paths.is_empty() {
+                return;
+            }
+            drag.paths = Arc::new(paths);
+            waited.held = held;
+            drag.waited = Some(waited);
+            let _ = cx.update(|window, cx| {
+                apply(drag, decision, dest, &runner, shown.as_ref(), window, cx);
+            });
+        })
+        .detach();
+}
+
 /// Shows `error` in the tab `runner`.
 fn say_error(runner: &Entity<Explorer>, error: String, cx: &mut App) {
     runner.update(cx, |e, cx| {
@@ -2227,6 +2272,17 @@ fn carry_out(
 ) -> bool {
     let (target, dest) = place.seen(&drag, cx);
     let decision = drag.decide(target, place.zone(window, cx), dest.as_deref(), window, cx);
+    if drag.source == Source::External
+        && can_wait(decision.op)
+        && let Some(runner) = &runner
+        && let Some(coming) = crate::platform::sys::files_after_drop(hold_temp_drop)
+    {
+        let dest = dest.as_deref().map(Path::to_path_buf);
+        let shown = place.tab.as_ref().and_then(|tab| tab.shown(cx));
+        let tabs = (runner.clone(), shown);
+        wait_for_files(drag, (decision, dest), coming, tabs, window, cx);
+        return false;
+    }
     let mut went_in = false;
     match (decision.op, place.on_add.as_ref()) {
         (Op::WaitForShortcut, _) => {
@@ -2311,8 +2367,8 @@ fn finish_drop(cx: &mut App) {
 const SCROLL_BAND: f32 = 28.;
 /// How far a drag at the very edge scrolls each tick, in unscaled pixels; less further in.
 const SCROLL_STEP: f32 = 14.;
-/// How often a drag resting in the band scrolls.
-const SCROLL_TICK: std::time::Duration = std::time::Duration::from_millis(16);
+/// How often a drag resting in the band scrolls, and a selection box resting past its list.
+pub(super) const SCROLL_TICK: std::time::Duration = std::time::Duration::from_millis(16);
 
 /// Which way an area scrolls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2329,10 +2385,25 @@ impl gpui::Global for EdgeScrolling {}
 /// While anything is dragged (files, a favorite, a tab), an area scrolled by `scroll` scrolls
 /// when the pointer rests in the band along its start or end edge, faster nearer the edge, as
 /// File Explorer and Total Commander do: places out of view can be reached without letting go.
-/// Placed in the area's element (it draws nothing).
+/// Placed in the area's element (it draws nothing). Not under an open layout editor, whose
+/// buttons are dragged over the window without going into it.
 pub(crate) fn edge_scroller(
     scroll: gpui::ScrollHandle,
     axis: ScrollAxis,
+    cx: &App,
+) -> Option<AnyElement> {
+    scroller(scroll, axis, false, cx)
+}
+
+/// [`edge_scroller`] for the sidebar's places, which the layout editor arranges where they are.
+pub(crate) fn places_edge_scroller(scroll: gpui::ScrollHandle, cx: &App) -> Option<AnyElement> {
+    scroller(scroll, ScrollAxis::Vertical, true, cx)
+}
+
+fn scroller(
+    scroll: gpui::ScrollHandle,
+    axis: ScrollAxis,
+    arranged: bool,
     cx: &App,
 ) -> Option<AnyElement> {
     if !cx.has_active_drag() {
@@ -2346,6 +2417,7 @@ pub(crate) fn edge_scroller(
                     if phase != DispatchPhase::Bubble
                         || !cx.has_active_drag()
                         || edge_step(&scroll, axis, e.position) == 0.
+                        || (!arranged && crate::layout::marks::on_in(window))
                     {
                         return;
                     }
@@ -2695,8 +2767,10 @@ pub(crate) fn apply(
         return false;
     }
     let paths = Arc::unwrap_or_clone(paths);
-    // A program's placeholder folders go through the shell's copy, at once (#699).
+    // A program's placeholder folders go through the shell's copy, at once (#699). Files that were
+    // waited for are none.
     if source == Source::External
+        && waited.is_none()
         && let Some(dest) = dest.as_deref()
         && may_be_placeholders(decision.op, allowed, dest)
         && let Some(result) = crate::platform::sys::copy_placeholders(&paths, dest)

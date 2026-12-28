@@ -51,6 +51,7 @@ mod split;
 mod system;
 mod take;
 mod zip_parallel;
+mod zip_password;
 mod zstd;
 
 pub use contents::{
@@ -193,6 +194,23 @@ pub enum ArchiveError {
     /// can't be told apart).
     #[error("{}", t!("archive.wrong_password"))]
     WrongPassword,
+    /// It is password-protected, and the reader Windows has for the format can't decrypt: no
+    /// password helps, so none is asked for (#2639).
+    #[error("{}", t!("archive.locked", format = .format))]
+    Locked {
+        /// Format label (`RAR`, `tar.xz`...).
+        format: &'static str,
+    },
+    /// Windows' reader failed on what is in the file: a checksum that doesn't match, or data it
+    /// can't decode. It may get this wrong of a file that is fine, so no damage is claimed (#2347).
+    #[error("{}", t!("archive.unreadable", format = .format))]
+    Unreadable {
+        /// Format label (`RAR`).
+        format: &'static str,
+        /// How the reading failed, for the log.
+        #[source]
+        source: Box<Self>,
+    },
     /// The archive uses a compression method the reader doesn't implement.
     #[error("{}", t!("archive.unsupported_method", method = .method))]
     UnsupportedMethod {
@@ -827,13 +845,40 @@ fn take_out(
             drop(file);
             system::extract(kind, archive, places, opts)
         }
-    }?;
+    }
+    .map_err(|error| match kind {
+        ArchiveKind::Rar => unreadable_rar(error),
+        _ => error,
+    })?;
     // Every entry asked for comes up once, or this isn't the archive they were listed from.
     let asked = places.wanted.map_or(0, Wanted::count);
     if !summary.cancelled && summary.met() < asked {
         return Err(changed());
     }
     Ok(summary)
+}
+
+/// A failure to decode a RAR as [`ArchiveError::Unreadable`]; trouble with the disk, the
+/// destination or a password stays as it is.
+fn unreadable_rar(error: ArchiveError) -> ArchiveError {
+    let decoding = match &error {
+        ArchiveError::NotSystemFormat { .. }
+        | ArchiveError::CorruptSystem { .. }
+        | ArchiveError::NotTar { .. }
+        | ArchiveError::CorruptTar { .. }
+        | ArchiveError::TarFailed { .. } => true,
+        // A failure of the disk has the system's error code; the decoder's and the check's don't.
+        ArchiveError::Read { source, .. } => source.raw_os_error().is_none(),
+        _ => false,
+    };
+    if !decoding {
+        return error;
+    }
+    log::warn!("Windows' reader couldn't read a RAR: {error}");
+    ArchiveError::Unreadable {
+        format: ArchiveKind::Rar.label(),
+        source: Box::new(error),
+    }
 }
 
 /// After extracting into a new folder: when the folder holds exactly one item and it is a folder
@@ -1155,11 +1200,10 @@ fn write_zip(to: File, entries: &[Entry], adding: &mut Adding<'_>) -> Result<boo
 }
 
 /// How the files put into a zip are encrypted, with which password.
-#[derive(Clone, Copy)]
-enum Lock<'a> {
-    Aes(zip::AesMode, &'a str),
+enum Lock {
+    Aes(zip::AesMode, Vec<u8>),
     /// The old method, for zips that have it already.
-    ZipCrypto(&'a str),
+    ZipCrypto(Vec<u8>),
 }
 
 /// Puts files and folders into a zip that is being written: a new one, or one that is changed
@@ -1167,7 +1211,7 @@ enum Lock<'a> {
 struct Adding<'a> {
     opts: &'a CompressOptions<'a>,
     /// Folders are never encrypted.
-    lock: Option<Lock<'a>>,
+    lock: Option<Lock>,
     progress: ExtractProgress,
     /// Folders added.
     dirs: u64,
@@ -1256,13 +1300,13 @@ impl<'a> Adding<'a> {
         } else {
             options
         };
-        let started = match self.lock {
+        let started = match &self.lock {
             None => zip.start_file(name, options),
             Some(Lock::Aes(mode, password)) => {
-                zip.start_file(name, options.with_aes_encryption(mode, password))
+                zip.start_file(name, options.with_aes_encryption_bytes(*mode, password))
             }
             Some(Lock::ZipCrypto(password)) => {
-                FileOptionsExt::with_deprecated_encryption(options, password.as_bytes())
+                FileOptionsExt::with_deprecated_encryption(options, password)
                     .and_then(|options| zip.start_file(name, options))
             }
         };
@@ -2069,6 +2113,8 @@ struct ZipEntryInfo {
     index: usize,
     /// Needs the password (folders never do).
     encrypted: bool,
+    /// The password, once it is known to open it.
+    password: Option<Arc<[u8]>>,
     /// Its compression method's id, to name one Arke can't read.
     method: u16,
     /// Where it goes under the destination; `None` for a name that isn't safe.
@@ -2132,6 +2178,7 @@ fn extract_zip(
         ZipEntryInfo {
             index,
             encrypted: entry.encrypted() && !entry.is_dir(),
+            password: None,
             method: zip_method(&entry),
             dir: entry.is_dir(),
             makes: entry.is_dir() && rel.as_ref().is_some_and(|rel| places.makes(rel)),
@@ -2139,18 +2186,23 @@ fn extract_zip(
         }
     };
     // Any entry can be gone to at once, so the ones not asked for aren't even looked at.
-    let entries: Vec<ZipEntryInfo> = match places.wanted {
+    let mut entries: Vec<ZipEntryInfo> = match places.wanted {
         None => (0..zip.len()).map(info).collect(),
         Some(wanted) => wanted.entries().map(info).collect(),
     };
     // A password-protected entry: ask for the password instead of calling the archive damaged
     // (#282), and check it against every such entry (each has its own check value, read without
     // decoding anything) before anything is written, so a mixed archive isn't left half extracted.
-    if entries.iter().any(|e| e.encrypted) {
+    let locked: Vec<(usize, u16)> = entries
+        .iter()
+        .filter(|e| e.encrypted)
+        .map(|e| (e.index, e.method))
+        .collect();
+    if !locked.is_empty() {
         let password = opts.password.ok_or(ArchiveError::Encrypted)?;
-        for entry in entries.iter().filter(|e| e.encrypted) {
-            zip.by_index_decrypt(entry.index, password.as_bytes())
-                .map_err(|source| zip_error(source, true, entry.method))?;
+        let password: Arc<[u8]> = zip_password::find(&mut zip, &locked, password)?.into();
+        for entry in entries.iter_mut().filter(|e| e.encrypted) {
+            entry.password = Some(Arc::clone(&password));
         }
     }
     (opts.progress)(progress);
@@ -2193,8 +2245,8 @@ fn extract_zip_entry<R: Read + io::Seek>(
     // zstd is decoded here, from the raw bytes (`zstd.rs`); encrypted, it is left to the
     // zip crate, which says it can't.
     let zstd = info.method == zstd::ZIP_ZSTD && !encrypted;
-    let entry = match opts.password.filter(|_| encrypted) {
-        Some(password) => zip.by_index_decrypt(i, password.as_bytes()),
+    let entry = match &info.password {
+        Some(password) => zip.by_index_decrypt(i, password),
         None if zstd => zip.by_index_raw(i),
         None => zip.by_index(i),
     };
@@ -3535,6 +3587,45 @@ mod tests {
             "{err:?}"
         );
         assert!(err.to_string().contains("RAR"), "{err}");
+    }
+
+    /// #2889: a process started while something is taken out must not keep the archive in use.
+    #[cfg(windows)]
+    #[test]
+    fn a_process_started_meanwhile_does_not_keep_the_archive_open() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let Some(api) = libarchive::api() else {
+            return;
+        };
+        let sb = Sandbox::new("libarchive-inherit");
+        let path = sb.0.join("films.tar.xz");
+        sample_pax_tar(&path, 3);
+        let started = Mutex::new(None);
+        let progress = |p: ExtractProgress| {
+            if p.files > 0 {
+                started.lock().get_or_insert_with(|| {
+                    std::process::Command::new("ping")
+                        .args(["-n", "30", "127.0.0.1"])
+                        .stdout(std::process::Stdio::null())
+                        .spawn()
+                        .unwrap()
+                });
+            }
+        };
+        let cancel = AtomicBool::new(false);
+        libarchive::extract(
+            api,
+            ArchiveKind::TarXz,
+            &path,
+            &Places::everything(&sb.0.join("out")),
+            &opts(&cancel, &progress),
+        )
+        .unwrap();
+        let alone = fs::File::options().read(true).share_mode(0).open(&path);
+        let mut child = started.into_inner().expect("started while it was read");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        alone.expect("nobody has it open any more");
     }
 
     #[cfg(windows)]

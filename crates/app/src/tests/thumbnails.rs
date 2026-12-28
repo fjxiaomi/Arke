@@ -138,7 +138,9 @@ fn unknown_types_get_the_registered_icon(cx: &mut TestAppContext) {
         "asked at the drawn size, not the largest: {sizes:?}"
     );
 
-    // A network share: the type icon is already there; no file icon is loaded.
+    // A network share, with pictures off there: the type icon is already there; no file icon is
+    // loaded.
+    set_network_thumbnails(cx, false);
     view.update(cx, |v, cx| {
         v.navigate(PathBuf::from(r"\\nas\share\cad"), NavKind::New, cx);
     });
@@ -1485,20 +1487,30 @@ fn internet_shortcuts_show_the_icon_they_name(cx: &mut TestAppContext) {
 }
 
 /// With "Thumbnails on network locations" off, network locations get no thumbnails and no system
-/// icons (local disks only); on, they get thumbnails, and no icon is read from a program.
+/// icons (local disks only); on, they get thumbnails and programs' icons (#2892), and no icon is
+/// read for a shortcut, which may point anywhere.
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "UNC paths")]
 fn network_folders_get_no_thumbnails_or_system_icons(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(
         r"\\server\share",
-        vec![file("a.png", 100), file("app.exe", 100)],
+        vec![
+            file("a.png", 100),
+            file("app.exe", 100),
+            file("go.lnk", 100),
+        ],
     );
     fs.set_content(r"\\server\share\a.png", png_bytes(10, 10));
+    fs.insert_dir(r"C:\w", Vec::new());
     let shell = Arc::new(FakeShell::default());
-    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"\\server\share");
-    wait_until(cx, &view, "load", loaded(r"\\server\share"));
+    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\w");
+    wait_until(cx, &view, "load", loaded(r"C:\w"));
     set_network_thumbnails(cx, false);
+    view.update(cx, |v, cx| {
+        v.navigate(PathBuf::from(r"\\server\share"), NavKind::New, cx);
+    });
+    wait_until(cx, &view, "share", loaded(r"\\server\share"));
     cx.simulate_keystrokes("ctrl-shift-2");
     for _ in 0..20 {
         cx.update(|window, _| window.refresh());
@@ -1508,17 +1520,15 @@ fn network_folders_get_no_thumbnails_or_system_icons(cx: &mut TestAppContext) {
     assert!(loaded_media(&view, cx).is_empty());
     assert!(shell.icons.lock().is_empty());
 
-    // With "thumbnails on network locations" enabled: images are read. A program's icon is not:
-    // it is read from each file, so it keeps the type's, as with the setting off (#1606).
     network_thumbnails_on(cx);
     draw_with_clock(cx, "a thumbnail after enabling the setting", |cx| {
-        thumbnails_made(&view, cx) == 1
+        thumbnails_made(&view, cx) == 1 && !shell.icons.lock().is_empty()
     });
     draw_frames(cx, 30);
-    assert!(
-        shell.icons.lock().is_empty(),
-        "no icon read from the share: {:?}",
-        shell.icons.lock()
+    assert_eq!(
+        *shell.icons.lock(),
+        [PathBuf::from(r"\\server\share\app.exe")],
+        "the program's, and not the shortcut's"
     );
 }
 

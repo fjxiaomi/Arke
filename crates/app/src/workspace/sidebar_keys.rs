@@ -32,8 +32,10 @@ use gpui::{
 };
 
 use super::Workspace;
+use super::sidebar::Run;
 use crate::a11y::A11yExt as _;
 use crate::key_reorder::KeyMove;
+use crate::keynav::step_around;
 use crate::settings::{PinSlot, SettingsStore};
 use crate::theme;
 
@@ -102,33 +104,6 @@ pub(crate) fn bind_keys(cx: &mut gpui::App) {
         // A space typed in a rename box in the sidebar is text, not "open the row" (#807).
         gpui::KeyBinding::new("space", gpui::NoAction, Some("Sidebar > TextInput")),
     ]);
-    // Tab walks the stops from the places that are one (the list, the tree, the Home page, the
-    // pane row). Anywhere else Tab keeps its own meaning: menus, dialogs, a rename box, the
-    // settings pages. The path bar and the search box use Tab themselves (completing a path,
-    // entering the search panel) and hand it on when they have nothing to do with it, so only
-    // Shift+Tab is bound there.
-    // A page's own search box (Home, the Recycle Bin) too: it has no use for Tab, and it isn't
-    // always drawn inside one of the others (not with the sidebar collapsed, #795).
-    for context in [
-        "FileList",
-        "Sidebar",
-        "HomePage",
-        "RecycleBin",
-        "Toolbar",
-        "PageSearch",
-    ] {
-        cx.bind_keys([
-            gpui::KeyBinding::new("tab", FocusNextStop, Some(context)),
-            gpui::KeyBinding::new("shift-tab", FocusPrevStop, Some(context)),
-        ]);
-    }
-    for context in ["PathBar", "FilterBar"] {
-        cx.bind_keys([gpui::KeyBinding::new(
-            "shift-tab",
-            FocusPrevStop,
-            Some(context),
-        )]);
-    }
 }
 
 /// Opens a row (a click on it).
@@ -191,6 +166,9 @@ pub(super) struct SidebarKeys {
     /// Rows drawn this frame, by key, with where they were drawn (set while painting) and
     /// the part of the sidebar they are in.
     rows: RefCell<HashMap<SharedString, (NavRow, DrawnAt, Part)>>,
+    /// The runs of folders in the trees of which only the rows in view are drawn, and so in
+    /// `rows`; the keyboard goes to the others too.
+    runs: RefCell<Vec<Rc<Run>>>,
     /// The part the rows being drawn are in.
     pub(super) part: Cell<Part>,
     /// How much deeper the rows being drawn are than they say: 1 for the favorites in a group,
@@ -226,9 +204,11 @@ impl SidebarKeys {
                 // The Shelf's list scrolls to its items itself.
                 let cursor = (self.cursor.borrow().clone())
                     .filter(|key| !super::shelf_view::is_item(key))?;
-                let rows = self.rows.borrow();
-                let (_, at, part) = rows.get(&cursor)?;
-                Some((at.get()?, *part))
+                if let Some((_, at, part)) = self.rows.borrow().get(&cursor) {
+                    return Some((at.get()?, *part));
+                }
+                let (run, ix) = self.in_run(&cursor)?;
+                Some((run.bounds(ix)?, run.part()))
             })
             .flatten();
         // The rows note where they are only once the keyboard is in the sidebar: a cursor that
@@ -237,6 +217,7 @@ impl SidebarKeys {
             self.reveal.set(false);
         }
         self.rows.borrow_mut().clear();
+        self.runs.borrow_mut().clear();
         self.here.borrow_mut().take();
         self.nearest.borrow_mut().take();
         reveal
@@ -259,16 +240,39 @@ impl SidebarKeys {
         self.reveal.set(true);
     }
 
-    /// Rows in the order they were drawn: top to bottom, then left to right. Rows not drawn yet
-    /// come last, in no particular order.
-    fn ordered(&self) -> Vec<(SharedString, NavRow)> {
+    /// Notes a run of folders drawn this frame, while the rows are noted (`Sidebar::nav_row`).
+    pub(super) fn add_run(&self, run: &Rc<Run>) {
+        if self.focused.get() || crate::a11y::active() {
+            self.runs.borrow_mut().push(Rc::clone(run));
+        }
+    }
+
+    /// The run the row `key` is in, and which one it is there.
+    pub(super) fn in_run(&self, key: &str) -> Option<(Rc<Run>, usize)> {
+        (self.runs.borrow().iter()).find_map(|run| Some((Rc::clone(run), run.find(key)?)))
+    }
+
+    /// Rows with their depth in the order they were drawn: top to bottom, then left to right. Rows
+    /// not drawn yet come last, in no particular order. Of the rows out of view in a run, only the
+    /// ones a key can go to are here.
+    fn ordered(&self) -> Vec<(SharedString, usize)> {
         let rows = self.rows.borrow();
         let mut out: Vec<_> = rows
             .iter()
             // The Shelf's list makes its first row to measure it, also when it is scrolled away.
             .filter(|(key, (_, at, _))| at.get().is_some() || !super::shelf_view::is_item(key))
-            .map(|(key, (row, at, part))| (key.clone(), row.clone(), at.get(), *part))
+            .map(|(key, (row, at, part))| (key.clone(), row.depth, at.get(), *part))
             .collect();
+        let cursor = (self.cursor.borrow().as_ref()).and_then(|key| self.in_run(key));
+        for run in self.runs.borrow().iter() {
+            let at = (cursor.as_ref()).and_then(|(on, ix)| Rc::ptr_eq(on, run).then_some(*ix));
+            for ix in run.reachable(at) {
+                let key = run.key(ix);
+                if !rows.contains_key(&key) {
+                    out.push((key, run.nav_depth(), run.bounds(ix), run.part()));
+                }
+            }
+        }
         // The parts one after the other, whatever each is scrolled to.
         out.sort_by(|a, b| {
             let key = |b: Option<Bounds<Pixels>>| {
@@ -282,7 +286,9 @@ impl SidebarKeys {
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
         });
-        out.into_iter().map(|(k, r, ..)| (k, r)).collect()
+        (out.into_iter())
+            .map(|(key, depth, ..)| (key, depth))
+            .collect()
     }
 
     /// Notes that the row `key`, drawn this frame, is a folder above the current one, `depth`
@@ -335,7 +341,11 @@ impl SidebarKeys {
 
     /// Where the row with `key` was last drawn.
     fn drawn_at(&self, key: &SharedString) -> Option<Bounds<Pixels>> {
-        self.rows.borrow().get(key).and_then(|(_, at, _)| at.get())
+        if let Some((_, at, _)) = self.rows.borrow().get(key) {
+            return at.get();
+        }
+        let (run, ix) = self.in_run(key)?;
+        run.bounds(ix)
     }
 }
 
@@ -355,7 +365,7 @@ impl Workspace {
             return Region::Search;
         }
         let view = self.active_view().read(cx);
-        if view.toolbar_held(window) {
+        if view.toolbar_held(window) || self.recycle_bar_held(window, cx) {
             return Region::Toolbar;
         }
         if view.error_toast_held(window) {
@@ -421,7 +431,7 @@ impl Workspace {
             return Some(Stop::Search);
         }
         let view = self.active_view().read(cx);
-        if view.toolbar_held(window) {
+        if view.toolbar_held(window) || self.recycle_bar_held(window, cx) {
             return Some(Stop::Toolbar);
         }
         match view.typing_in(window, cx) {
@@ -457,7 +467,8 @@ impl Workspace {
         }
         // A page replaces the panes, the path bar, the pane row and the search box with it: they
         // aren't drawn, so the keyboard can't be left on them. A page's own search box (#559) is
-        // reached with Ctrl+F and F6, and isn't in the round either (see `step_stop`).
+        // reached with Ctrl+F and F6, the Recycle Bin's command bar (#1042) with F6, and they
+        // aren't in the round either (see `step_stop`).
         if !page {
             ring.extend([Stop::PathBar, Stop::Toolbar, Stop::Search]);
         } else if !self.sidebar_takes_keys() && self.shown_page_search(cx).is_some() {
@@ -490,9 +501,12 @@ impl Workspace {
             return true;
         }
         let ring = self.stops(cx);
-        // From a page's own search box: Tab goes on into the page, Shift+Tab to the stop before
-        // it, as from the folder's box.
-        if now == Stop::Search && self.page_focus(cx).is_some() && !ring.contains(&Stop::Search) {
+        // From a page's own search box or command bar: Tab goes on into the page, Shift+Tab to the
+        // stop before it, as from the folder's box.
+        if matches!(now, Stop::Search | Stop::Toolbar)
+            && self.page_focus(cx).is_some()
+            && !ring.contains(&now)
+        {
             let next = if forward {
                 ring[0]
             } else {
@@ -515,11 +529,7 @@ impl Workspace {
             return true;
         }
         let at = ring.iter().position(|s| *s == now).unwrap_or(0);
-        let next = if forward {
-            ring[(at + 1) % ring.len()]
-        } else {
-            ring[(at + ring.len() - 1) % ring.len()]
-        };
+        let next = ring[step_around(Some(at), ring.len(), forward)];
         if now == Stop::PathBar {
             self.active_view()
                 .update(cx, |e, cx| e.cancel_path_edit(window, cx));
@@ -563,14 +573,15 @@ impl Workspace {
         let sidebar = self.sidebar_takes_keys();
         // A page replaces the pane row, the search box and (but on Home, #479) the path bar
         // with it: F6 skips them, as Tab does (`stops`), or the keyboard is left on something
-        // not drawn (#795). A page's own search box is an area of its own.
+        // not drawn (#795). A page's own search box is an area of its own, and so is the Recycle
+        // Bin's command bar (#1042).
         let page = self.page_focus(cx).is_some();
         let error = self.active_view().read(cx).error_toast_shown();
         let tags = self.active_view().read(cx).tag_corner_shown(cx);
         let drawn = |region: Region| match region {
             Region::Tags => !page && tags,
             Region::Sidebar => sidebar,
-            Region::Toolbar => !page,
+            Region::Toolbar => !page || self.recycle_open(),
             Region::PathBar => !page || self.home_open(),
             Region::Search => !page || self.shown_page_search(cx).is_some(),
             // Only while an error is up (#795).
@@ -579,11 +590,7 @@ impl Workspace {
         };
         let mut next = at;
         let next = loop {
-            next = if forward {
-                (next + 1) % order.len()
-            } else {
-                (next + order.len() - 1) % order.len()
-            };
+            next = step_around(Some(next), order.len(), forward);
             if drawn(order[next]) {
                 break order[next];
             }
@@ -605,11 +612,9 @@ impl Workspace {
         match region {
             Region::Sidebar => {
                 let keys = &self.sidebar.read(cx).keys;
-                let known = keys
-                    .cursor
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|c| keys.rows.borrow().contains_key(c));
+                let known = keys.cursor.borrow().as_ref().is_some_and(|c| {
+                    keys.rows.borrow().contains_key(c) || keys.in_run(c).is_some()
+                });
                 if !known {
                     let start = keys.start_row();
                     *keys.cursor.borrow_mut() = start;
@@ -628,7 +633,11 @@ impl Workspace {
                     e.focus_path_bar(&crate::explorer::FocusPathBar, window, cx);
                 }),
             },
-            Region::Toolbar => view.update(cx, |e, cx| e.focus_toolbar(window, cx)),
+            Region::Toolbar => {
+                if !self.focus_recycle_bar(window, cx) {
+                    view.update(cx, |e, cx| e.focus_toolbar(window, cx));
+                }
+            }
             Region::Search => {
                 if !self.focus_page_search(window, cx) {
                     view.update(cx, |e, cx| {
@@ -657,10 +666,11 @@ impl Workspace {
         *self.sidebar.read(cx).keys.cursor.borrow_mut() = Some(key);
     }
 
-    /// Moves the cursor to the row `pick` chooses from the rows in order and the cursor's place.
+    /// Moves the cursor to the row `pick` chooses from the rows in order, each with its depth, and
+    /// the cursor's place.
     fn move_sidebar_cursor(
         &mut self,
-        pick: impl FnOnce(&[(SharedString, NavRow)], Option<usize>) -> Option<usize>,
+        pick: impl FnOnce(&[(SharedString, usize)], Option<usize>) -> Option<usize>,
         cx: &mut Context<Self>,
     ) {
         let keys = &self.sidebar.read(cx).keys;
@@ -860,7 +870,7 @@ impl Workspace {
                 self.move_sidebar_cursor(
                     |rows, at| {
                         let ix = at? + 1;
-                        (rows.get(ix)?.1.depth > row.depth).then_some(ix)
+                        (rows.get(ix)?.1 > row.depth).then_some(ix)
                     },
                     cx,
                 );
@@ -886,7 +896,7 @@ impl Workspace {
         }
         // Up to the row it is under.
         self.move_sidebar_cursor(
-            |rows, at| (0..at?).rev().find(|&ix| rows[ix].1.depth < row.depth),
+            |rows, at| (0..at?).rev().find(|&ix| rows[ix].1 < row.depth),
             cx,
         );
     }
@@ -914,7 +924,7 @@ impl Workspace {
             let Some(key) = sidebar.keys.cursor.borrow().clone() else {
                 return;
             };
-            (sidebar.keys.row(&key), sidebar.keys.drawn_at(&key))
+            (sidebar.cursor_row(), sidebar.keys.drawn_at(&key))
         };
         let (Some(menu), Some(at)) = (row.and_then(|r| r.menu), at) else {
             return;
@@ -933,14 +943,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let row = {
-            let sidebar = self.sidebar.read(cx);
-            let Some(key) = sidebar.keys.cursor.borrow().clone() else {
-                return;
-            };
-            sidebar.keys.row(&key)
-        };
-        let Some(menu) = row.and_then(|r| r.menu) else {
+        let Some(menu) = self.sidebar.read(cx).cursor_row().and_then(|r| r.menu) else {
             return;
         };
         let rename = menu(self, cx).into_iter().find_map(|(_, action)| {
@@ -1056,7 +1059,8 @@ impl Workspace {
 ///
 /// On a page that replaces the panes (Home, the Recycle Bin), the stops are the page and the
 /// sidebar only; each section of the Home page (favorites, drives, ...) is a stop of its own.
-/// Home's path bar (#479) is reached with Ctrl+L and F6; Tab from it goes on into the page.
+/// Home's path bar (#479) is reached with Ctrl+L and F6, the Recycle Bin's command bar (#1042) with
+/// F6; Tab from them goes on into the page.
 ///
 /// File Explorer's own order jumps around the window; this one follows F6, so the two keys
 /// agree about where things are. The tab strip and the preview are not stops.
@@ -1078,7 +1082,7 @@ pub(super) enum Region {
     List,
     Sidebar,
     PathBar,
-    /// The pane row's buttons, beside the path bar.
+    /// The pane row's buttons, beside the path bar; on the Recycle Bin page, its command bar's.
     Toolbar,
     Search,
     /// The list of tags in the corner of the status row, which opens (#312).

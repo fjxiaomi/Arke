@@ -95,6 +95,21 @@ fn unix_seconds(time: SystemTime) -> i64 {
     }
 }
 
+/// `time` as `MFMT` takes it, `YYYYMMDDHHMMSS` in UTC; `None` for a year that isn't four digits.
+pub(super) fn fact_time(time: SystemTime) -> Option<String> {
+    let seconds = unix_seconds(time);
+    let (year, month, day) = arke_core::time::civil_from_days(seconds.div_euclid(86_400));
+    let of_day = seconds.rem_euclid(86_400);
+    (1..=9999).contains(&year).then(|| {
+        format!(
+            "{year:04}{month:02}{day:02}{:02}{:02}{:02}",
+            of_day / 3600,
+            of_day / 60 % 60,
+            of_day % 60
+        )
+    })
+}
+
 /// Whether a listed time has hours and minutes: an old file's line gives only its day, which reads
 /// as midnight.
 pub(super) fn has_clock(listed: SystemTime) -> bool {

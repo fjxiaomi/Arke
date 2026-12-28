@@ -25,7 +25,6 @@ use std::sync::Arc;
 use arke_core::Fs;
 use arke_core::failure::FailReason;
 use gpui::{Context, ScrollStrategy, Window};
-use rust_i18n::t;
 
 use super::{JobEnv, OpFollowUp, RenameAgain, RenameInFlight, all_failed_for, still_busy};
 use crate::explorer::confirm::{ConfirmAction, item_name};
@@ -178,7 +177,7 @@ impl Explorer {
             path: taken.path,
             new_name: taken.name,
         };
-        self.show_op_failure(op.verb(), &taken.error, Some(&op), None, cx);
+        self.show_op_failure(op.verb(), &taken.error, Some(&op), None, None, cx);
         cx.notify();
     }
 
@@ -242,8 +241,8 @@ impl Explorer {
             ..OpFollowUp::default()
         };
         let mut again = again;
-        // A search hit follows the rename by itself.
-        if !again.in_search {
+        // A search hit and an item of a level's column follow the rename by themselves.
+        if !again.in_search && again.level.is_none() {
             let row = arke_core::tree::join(arke_core::tree::parent(&again.name), name);
             // Selected from now on, as the name typed in the box was.
             self.selection.select_name(Arc::clone(&row));
@@ -287,17 +286,17 @@ impl Explorer {
         let subject = Some((item_name(&path), 1));
         let (job, progress) = self.track_op("op.move", subject, true, cx);
         spawn_thread("merge-folder", move || {
-            let (op, result, undo, lossy) = match merge_op(&*env.fs, &path, &into) {
+            let (op, result, undo, reruns) = match merge_op(&*env.fs, &path, &into) {
                 Ok(op) => {
-                    let (result, undo, _, _, lossy) = env.run(&op, &progress);
-                    (Some(op), result, undo, lossy)
+                    let (result, undo, _, _, reruns) = env.run(&op, &progress);
+                    (Some(op), result, undo, reruns)
                 }
                 Err(error) => (None, Err(error), None, None),
             };
             let mut follow = OpFollowUp {
                 undo,
                 job,
-                lossy,
+                reruns,
                 ..follow
             };
             // The rename again, when the name was free after all or something other than a folder

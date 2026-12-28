@@ -10,36 +10,11 @@
 
 use gpui::{Bounds, Modifiers, MouseButton, Pixels, Point, point, px};
 
+pub(super) use super::kit::{bounds, change, current, drawn, in_w as p, refresh};
 use super::*;
-use crate::settings::{Settings, SettingsStore};
 
 /// Too long for a tile.
 pub(super) const LONG: &str = "Quarterly reports for the board";
-
-pub(super) fn p(name: &str) -> PathBuf {
-    PathBuf::from(r"C:\w").join(name)
-}
-
-pub(super) fn change(cx: &mut VisualTestContext, f: impl FnOnce(&mut Settings) + 'static) {
-    cx.update(|_, cx| SettingsStore::global(cx).update(cx, |s, cx| s.update(f, cx)));
-    cx.run_until_parked();
-}
-
-pub(super) fn current(cx: &mut VisualTestContext) -> Settings {
-    cx.update(|_, cx| SettingsStore::global(cx).read(cx).settings.clone())
-}
-
-pub(super) fn refresh(cx: &mut VisualTestContext) {
-    for _ in 0..3 {
-        cx.update(|window, _| window.refresh());
-        cx.run_until_parked();
-    }
-}
-
-pub(super) fn drawn(cx: &mut VisualTestContext, selector: &str) -> bool {
-    let id: &'static str = Box::leak(selector.to_owned().into_boxed_str());
-    cx.debug_bounds(id).is_some()
-}
 
 /// A window on `C:\w`, whose folders `a` to `d` and [`LONG`] can be favorites, and the shell that
 /// would run any file operation.
@@ -95,12 +70,6 @@ fn drop_outside(cx: &mut VisualTestContext) {
     cx.run_until_parked();
     refresh(cx);
     cx.update(|_, cx| assert!(!cx.has_active_drag()));
-}
-
-pub(super) fn bounds(cx: &mut VisualTestContext, selector: &str) -> Bounds<Pixels> {
-    let id: &'static str = Box::leak(selector.to_owned().into_boxed_str());
-    cx.debug_bounds(id)
-        .unwrap_or_else(|| panic!("{selector} is drawn"))
 }
 
 /// The tiles show a favorite dragged from the list can go up there: the "Move to the tiles" slot
@@ -444,6 +413,23 @@ fn a_default_folder_taken_off_comes_back_from_the_heading(cx: &mut TestAppContex
     side_menus::right_click(cx, "pin-list-label");
     let rows = side_menus::labels(cx).expect("the heading's menu");
     assert!(!rows.contains(&add_back), "nothing left to add: {rows:?}");
+}
+
+/// A favorite can be removed from its menu also with "Add to favorites" turned off in Settings,
+/// which is the same entry (#2785, #2761); a folder that is none has no row for it then.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn a_favorite_can_be_removed_with_the_entry_turned_off(cx: &mut TestAppContext) {
+    let (_ws, cx) = window(cx);
+    change(cx, |st| {
+        st.favorites = Some(vec![p("a")]);
+        st.menu_hidden = vec!["pin".to_owned()];
+    });
+    refresh(cx);
+    side_menus::right_click(cx, "tile-slot-0");
+    side_menus::pick(cx, &t!("sidebar.remove_favorite"));
+    refresh(cx);
+    assert!(!current(cx).is_pinned(&p("a"), &[]), "removed");
 }
 
 /// Dragged out and back over the sidebar, a favorite stops showing it would go and stays.

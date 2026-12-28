@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyBinding, SharedString, Subscription, Window,
+    App, Context, Entity, FocusHandle, Focusable, SharedString, Subscription, Window,
     WindowControlArea, actions, div, prelude::*,
 };
 
@@ -28,7 +28,7 @@ use crate::explorer::{Explorer, Services, StartClock};
 use crate::palette::LocationPalette;
 use crate::redraw::Stores;
 use crate::settings::{SettingsStore, TabLayout};
-use crate::theme::{self, UiFont as _};
+use crate::theme;
 
 mod arrange;
 mod dialogs;
@@ -84,7 +84,9 @@ pub(crate) mod update_page;
 mod welcome;
 pub(crate) mod whats_new_page;
 mod workspace_card;
-pub(crate) use follow_rename::{Renames, follow_own_renames, follow_rename_everywhere};
+pub(crate) use follow_rename::{
+    Renames, folder_gone_everywhere, follow_own_renames, follow_rename_everywhere,
+};
 pub(crate) use home_page::home_on;
 pub(crate) use look::{apply_theme, chosen_accent};
 pub(crate) use report_page::{ReportDraft, ReportNote};
@@ -98,8 +100,8 @@ pub(crate) use sidebar::{
 };
 pub(crate) use tabmove::MovedTab;
 pub(crate) use tooltips::{
-    Tooltip, TooltipBelowExt, below_pointer, tooltip, tooltip_card, tooltip_text, tooltips_hidden,
-    wraps_in_tooltip,
+    Tooltip, TooltipBelowExt, below_pointer, heard, tooltip, tooltip_card, tooltip_text,
+    tooltips_hidden, wraps_in_tooltip,
 };
 
 /// The Arke window used last, where folders from other programs open as tabs (#11). gpui has no
@@ -163,6 +165,7 @@ actions!(
     ]
 );
 
+/// The keys that aren't a command's; the commands' are bound from their list (`commands.rs`).
 pub(crate) fn bind_keys(cx: &mut App) {
     crate::components::dialog::bind_keys(cx);
     settings_panel::bind_keys(cx);
@@ -174,24 +177,6 @@ pub(crate) fn bind_keys(cx: &mut App) {
     crate::recycle_bin::bind_keys(cx);
     crate::home::bind_keys(cx);
     crate::page_filter::bind_keys(cx);
-    let ctx = Some("Workspace");
-    cx.bind_keys([
-        KeyBinding::new("ctrl-t", OpenPalette, ctx),
-        KeyBinding::new("ctrl-n", NewWindow, ctx),
-        KeyBinding::new("ctrl-shift-p", OpenCommandPalette, ctx),
-        KeyBinding::new("ctrl-w", CloseTab, ctx),
-        KeyBinding::new("ctrl-shift-t", ReopenClosedTab, ctx),
-        KeyBinding::new("ctrl-f4", CloseTab, ctx),
-        KeyBinding::new("ctrl-tab", NextTab, ctx),
-        KeyBinding::new("ctrl-pagedown", NextTab, ctx),
-        KeyBinding::new("ctrl-shift-tab", PrevTab, ctx),
-        KeyBinding::new("ctrl-pageup", PrevTab, ctx),
-        KeyBinding::new("ctrl-shift-s", ToggleSyncBrowsing, ctx),
-        KeyBinding::new("ctrl-shift-d", CompareFolders, ctx),
-        KeyBinding::new("ctrl-b", ToggleSidebar, ctx),
-        KeyBinding::new("f6", sidebar_keys::FocusNextRegion, ctx),
-        KeyBinding::new("shift-f6", sidebar_keys::FocusPrevRegion, ctx),
-    ]);
     sidebar_keys::bind_keys(cx);
     // Shift+Alt with the arrows moves a favorite or a pinned command, as a drag does (#836).
     crate::key_reorder::bind_keys(cx, "Sidebar", crate::key_reorder::Layout::Tiles);
@@ -200,21 +185,6 @@ pub(crate) fn bind_keys(cx: &mut App) {
     // go into the box and back (#1431).
     menuprefs::bind_keys(cx);
     menu_editor::bind_keys(cx);
-    // The folder keys also work on the pages that cover a tab (Home, Settings, the Recycle Bin,
-    // What's new), which step aside for the folder under them (#77).
-    for page in ["HomePage", "SettingsPage", "RecycleBin", "WhatsNewPage"] {
-        let page = Some(page);
-        cx.bind_keys([
-            KeyBinding::new("alt-left", crate::explorer::GoBack, page),
-            KeyBinding::new("alt-right", crate::explorer::GoForward, page),
-            KeyBinding::new("alt-up", crate::explorer::GoUp, page),
-            KeyBinding::new("ctrl-l", crate::explorer::FocusPathBar, page),
-            KeyBinding::new("alt-d", crate::explorer::FocusPathBar, page),
-            KeyBinding::new("ctrl-f", crate::explorer::FocusFilter, page),
-            KeyBinding::new("ctrl-shift-f", crate::explorer::FocusSearch, page),
-            KeyBinding::new("ctrl-k", crate::explorer::FocusComputerSearch, page),
-        ]);
-    }
 }
 
 struct Pane {
@@ -322,6 +292,8 @@ pub(crate) fn pin_flash(path: &Path) -> Option<u32> {
 struct DraggedTab {
     ix: usize,
     title: SharedString,
+    /// The page it shows, if it shows one.
+    page: Option<crate::assets::Icon>,
     /// The drive or server its active side is on.
     root: Option<sidebar::Root>,
 }
@@ -349,19 +321,16 @@ impl Render for DraggedTab {
                 )
                 .child(pindrop::action_label())
         });
-        div()
+        theme::lifted(div())
             .h(theme::h_row())
             .px(theme::s_8())
             .flex()
             .items_center()
             .gap(theme::s_8())
             .rounded(theme::r_8())
-            .bg(theme::overlay())
-            .shadow(theme::elev_float())
-            .ui_font()
             .text_size(theme::fs_14())
             .text_color(theme::text())
-            .child(sidebar::folder_or_root(self.root.as_ref()))
+            .child(sidebar::page_or_root(self.page, self.root.as_ref()))
             .child(self.title.clone())
             .children(pin)
             .into_any_element()

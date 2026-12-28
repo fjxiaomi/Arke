@@ -668,7 +668,9 @@ mod tests {
         assert_eq!(remotes.read_head(&photo, 4).unwrap(), b"jpeg");
         let tmp_dir = tempfile::tempdir().unwrap();
         let dest = tmp_dir.path().join("copy.jpg");
-        remotes.download_file(&photo, &dest, &NoProgress).unwrap();
+        remotes
+            .download_file(&photo, &dest, entry.modified, &NoProgress)
+            .unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"jpeg bytes");
     }
 

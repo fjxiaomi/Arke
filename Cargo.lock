@@ -336,9 +336,10 @@ dependencies = [
 
 [[package]]
 name = "arke-app"
-version = "0.15.0"
+version = "0.15.2"
 dependencies = [
  "accesskit",
+ "arke-channel",
  "arke-core",
  "arke-indexd",
  "arke-lang",
@@ -351,12 +352,15 @@ dependencies = [
  "embed-resource",
  "env_logger",
  "flate2",
- "flume",
  "foldhash",
+ "getrandom 0.2.17",
+ "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "gpui-pre",
  "gpui-pre-platform",
  "gpui-pre-windows",
  "image",
+ "js-sys",
  "log",
  "minisign",
  "minisign-verify",
@@ -373,9 +377,17 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "unicode-segmentation",
+ "wasm-bindgen",
  "windows 0.62.2",
  "windows-core 0.62.2",
  "zip",
+]
+
+[[package]]
+name = "arke-channel"
+version = "0.0.0"
+dependencies = [
+ "flume",
 ]
 
 [[package]]
@@ -383,10 +395,10 @@ name = "arke-core"
 version = "0.0.0"
 dependencies = [
  "aho-corasick",
+ "arke-channel",
  "arke-formats",
  "crc32fast",
  "flate2",
- "flume",
  "hashbrown 0.16.1",
  "ignore",
  "image",
@@ -430,11 +442,11 @@ dependencies = [
 
 [[package]]
 name = "arke-indexd"
-version = "0.15.0"
+version = "0.15.2"
 dependencies = [
+ "arke-channel",
  "arke-core",
  "env_logger",
- "flume",
  "libc",
  "log",
  "parking_lot",
@@ -455,12 +467,12 @@ version = "0.0.0"
 name = "arke-platform"
 version = "0.0.0"
 dependencies = [
+ "arke-channel",
  "arke-core",
  "arke-lang",
  "arke-remote",
  "crc32fast",
  "encoding_rs",
- "flume",
  "image",
  "ksni",
  "libc",
@@ -486,10 +498,10 @@ dependencies = [
 name = "arke-remote"
 version = "0.0.0"
 dependencies = [
+ "arke-channel",
  "arke-core",
  "base64 0.22.1",
  "encoding_rs",
- "flume",
  "jiff",
  "log",
  "num-bigint 0.5.1",
@@ -520,6 +532,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "unicode-segmentation",
+ "wasm-bindgen",
  "windows 0.62.2",
  "x11rb",
 ]
@@ -528,7 +541,7 @@ dependencies = [
 name = "arke-video"
 version = "0.0.0"
 dependencies = [
- "flume",
+ "arke-channel",
  "libc",
  "log",
  "serde",

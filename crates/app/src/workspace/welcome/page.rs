@@ -34,7 +34,6 @@ use gpui::{
     MouseButton, MouseDownEvent, NavigationDirection, Pixels, Size, Stateful, Subscription, Window,
     div, point, prelude::*, px, svg,
 };
-use rust_i18n::t;
 
 use super::super::full_page::{self, Layout, Lights, Player};
 use super::super::settings_panel::{self as panel, OnPick, TileLook};
@@ -1100,10 +1099,7 @@ fn takeover_words(takeover: Takeover) -> (Cow<'static, str>, Cow<'static, str>) 
             t!("settings.takeover"),
             t!("onboarding.takeover_folders_desc"),
         ),
-        Takeover::FoldersAndWinE => (
-            t!("onboarding.takeover_all"),
-            t!("onboarding.takeover_all_desc"),
-        ),
+        Takeover::FoldersAndWinE => (t!("onboarding.takeover_all"), t!("settings.win_e_desc")),
     }
 }
 

@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use arke_core::failure::FailReason;
-use rust_i18n::t;
 
 pub(crate) use crate::platform::menu_handler;
 pub(crate) use menu_handler::{
@@ -996,7 +995,7 @@ pub(crate) enum BroughtOver {
 /// Why a drive that isn't locked can't be read (#1516).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(
-    not(windows),
+    all(not(windows), not(test)),
     expect(dead_code, reason = "only Windows tells why a drive can't be read")
 )]
 pub(crate) enum DriveFault {
@@ -1235,7 +1234,8 @@ pub(crate) trait Shell: Send + Sync + 'static {
     fn load_places(&self) -> Vec<Place>;
     /// The drives there are now, each with its kind as the system numbers it, to see whether one
     /// came or went (`drive_check.rs`): what the system has noted about them, no drive is read.
-    /// `None` when that isn't known, or where the system always says when one does (Linux).
+    /// The folders of the user's network locations, which are listed with them, count as drives that
+    /// aren't connected. `None` when that isn't known, or where the system always says when one does (Linux).
     /// Background thread.
     fn drives_now(&self) -> Option<Vec<(PathBuf, u32)>> {
         None
@@ -2096,6 +2096,13 @@ pub(crate) trait Shell: Send + Sync + 'static {
         let _ = root;
         false
     }
+    /// Whether the system has the connection of the mapped drive `root` down as lost (#3029). It
+    /// may only be idle: the drive is out of reach when it also doesn't answer. From the system's
+    /// own record, no network; background thread.
+    fn is_connection_lost(&self, root: &Path) -> bool {
+        let _ = root;
+        false
+    }
     /// Why the drive at `root`, which couldn't be listed and isn't locked, can't be read (#1516):
     /// `None` when it can't be told. May take many seconds on a failing drive; background thread.
     fn drive_fault(&self, root: &Path) -> Option<DriveFault> {
@@ -2282,6 +2289,13 @@ pub(crate) trait Shell: Send + Sync + 'static {
         let _ = share;
         Err(ShellError::Unsupported)
     }
+    /// The folders of the user's network locations that lead to `target`: deleting them takes it
+    /// out of the network locations, as deleting one in File Explorer does (#3074). Background
+    /// thread; the target isn't contacted.
+    fn network_locations_to(&self, target: &Path) -> Vec<PathBuf> {
+        let _ = target;
+        Vec::new()
+    }
     /// Start at Windows sign-in by adding or removing a shortcut in the user's Startup folder, no registry.
     /// Background thread.
     fn set_autostart(&self, on: bool) -> Result<(), ShellError> {
@@ -2398,19 +2412,57 @@ pub(crate) trait Shell: Send + Sync + 'static {
     fn beep(&self) {}
 }
 
-/// Shortcut file name such as `notes.txt - Shortcut.lnk` (localized; drive roots use the letter).
+/// Shortcut file name such as `notes.txt - Shortcut.lnk` (localized; drive roots use the letter),
+/// or as File Explorer's settings say (`naming`: its `link` value and `ShortcutNameTemplate`).
 /// Adds a number when `taken` reports the name exists.
 #[cfg_attr(
     not(windows),
     expect(dead_code, reason = "shortcut files (.lnk) are Windows'")
 )]
-pub(crate) fn shortcut_path(source: &Path, dest: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf {
+pub(crate) fn shortcut_path(
+    source: &Path,
+    dest: &Path,
+    naming: &(Option<Vec<u8>>, Option<String>),
+    taken: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    let (link, template) = naming;
+    let usual = |name: &str| t!("dnd.shortcut_name", name = name).into_owned();
     shortcut_path_named(
         source,
         dest,
-        |name| rust_i18n::t!("dnd.shortcut_name", name = name).into_owned(),
+        |name| shortcut_label(name, link.as_deref(), template.as_deref(), usual),
         taken,
     )
+}
+
+/// The name of a shortcut to `name`, without `.lnk`: by the `template` set for them (such as
+/// `"%s.lnk"`), else `name` alone where `link` says no suffix (it begins with four zero bytes),
+/// else `usual`.
+#[cfg_attr(
+    all(not(windows), not(test)),
+    expect(dead_code, reason = "shortcut files (.lnk) are Windows'")
+)]
+pub(crate) fn shortcut_label(
+    name: &str,
+    link: Option<&[u8]>,
+    template: Option<&str>,
+    usual: impl Fn(&str) -> String,
+) -> String {
+    let from_template = template.and_then(|template| {
+        let template = template.trim().trim_matches('"');
+        if !template.to_ascii_lowercase().ends_with(".lnk") {
+            return None;
+        }
+        let (before, after) = template[..template.len() - 4].split_once("%s")?;
+        // Nothing else to fill in, and nothing a file name can't have.
+        let odd = |c| "%\\/:*?\"<>|".contains(c);
+        (!before.contains(odd) && !after.contains(odd)).then(|| format!("{before}{name}{after}"))
+    });
+    match from_template {
+        Some(label) => label,
+        None if link.is_some_and(|value| value.starts_with(&[0; 4])) => name.to_owned(),
+        None => usual(name),
+    }
 }
 
 /// What an item is called in the Start menu's list of apps: a file goes without its extension.

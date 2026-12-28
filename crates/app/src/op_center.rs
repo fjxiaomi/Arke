@@ -16,7 +16,6 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use gpui::{App, BorrowAppContext, Context, EntityId, Global, Task};
-use rust_i18n::t;
 
 use crate::platform::types::TaskbarProgress;
 use crate::shell::{OpOutcome, OpProgress};
@@ -166,6 +165,9 @@ pub(crate) struct AdminAsk {
     pub(crate) op: crate::shell::FileOp,
     /// The compression or extraction that makes what `op` moves.
     pub(crate) pack: Option<crate::explorer::Pack>,
+    /// Where the items of `op` go, when some were refused inside a folder of the operation
+    /// (#2698): they run again there, with no name left to settle.
+    pub(crate) placed: Option<Box<crate::shell::SettledOp>>,
     /// Items the operation had in all. More than one: the card counts them and offers Skip.
     pub(crate) of: usize,
     /// Items it finished without permission.
@@ -194,6 +196,7 @@ impl AdminAsk {
 pub(crate) struct AdminRun {
     pub(crate) op: crate::shell::FileOp,
     pub(crate) pack: Option<crate::explorer::Pack>,
+    pub(crate) placed: Option<Box<crate::shell::SettledOp>>,
     /// A fresh progress handle for the background thread.
     pub(crate) progress: Arc<OpProgress>,
     /// The user's answers about names taken, from before.
@@ -736,6 +739,13 @@ impl OpCenter {
         (id, progress)
     }
 
+    /// A screen reader is told how job `id` ended, however short it was.
+    pub(crate) fn tell_end(cx: &mut App, id: u64) {
+        if cx.has_global::<Self>() {
+            cx.update_global::<Self, _>(|center, _| center.news.expect(id));
+        }
+    }
+
     /// [`Self::begin`] for a job that runs already, with its progress.
     pub(crate) fn begin_with(
         cx: &mut App,
@@ -1005,13 +1015,14 @@ impl OpCenter {
     }
 
     /// The failed job stopped on items only an administrator may change (#586): its card asks to
-    /// run `op` (those items, or what `pack` makes) so, in `pane`'s toasts and as its row here.
-    /// `done`: the items it finished.
+    /// run `op` (those items, where `placed` has them, or what `pack` makes) so, in `pane`'s toasts
+    /// and as its row here. `done`: the items it finished.
     pub(crate) fn ask_admin(
         cx: &mut App,
         id: u64,
         op: crate::shell::FileOp,
         pack: Option<crate::explorer::Pack>,
+        placed: Option<Box<crate::shell::SettledOp>>,
         done: usize,
         pane: EntityId,
     ) {
@@ -1027,6 +1038,7 @@ impl OpCenter {
                     of: job.subject.as_ref().map_or(1, |(_, count)| *count),
                     op,
                     pack,
+                    placed,
                     done,
                     phase: AdminPhase::Asking,
                     pane,
@@ -1053,6 +1065,7 @@ impl OpCenter {
                 job.admin = Some(AdminAsk {
                     op,
                     pack: Some(pack),
+                    placed: None,
                     of: 1,
                     done: 0,
                     phase: AdminPhase::Preparing,
@@ -1092,6 +1105,7 @@ impl OpCenter {
                 AdminPhase::Approving
             };
             let (op, pack) = (admin.op.clone(), admin.pack.clone());
+            let placed = admin.placed.clone();
             let progress = Arc::new(OpProgress::default());
             job.progress = Arc::clone(&progress);
             job.state = JobState::Running;
@@ -1104,6 +1118,7 @@ impl OpCenter {
             Some(AdminRun {
                 op,
                 pack,
+                placed,
                 progress,
                 answers: job.answers.clone(),
             })
@@ -1921,6 +1936,11 @@ mod tests {
         };
         quiet.finished(&job, Instant::now());
         assert_eq!(quiet.line(), None);
+        // Unless it is a command's, which is asked for (#2203).
+        quiet.expect(job.id);
+        quiet.finished(&job, Instant::now());
+        let (_, done) = quiet.line().expect("asked for");
+        assert!(done.contains(&job.detail()), "{done}");
     }
 
     /// A paused job says so, with neither speed nor time left, and shows yellow on the taskbar;

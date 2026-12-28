@@ -15,7 +15,6 @@ use gpui::{
     AnimationExt, AnyElement, App, ClickEvent, Context, KeyDownEvent, MouseDownEvent,
     MouseMoveEvent, Pixels, Point, SharedString, Window, canvas, div, prelude::*, px, svg,
 };
-use rust_i18n::t;
 
 use super::submenu::{HoverWait, RowBounds, opens_submenu};
 use super::tree::place_default_name;
@@ -26,6 +25,7 @@ use crate::explorer::{
     Cues, MenuCommand, MenuConfirm, MenuDismiss, MenuDown, MenuEnd, MenuHome, MenuLeft, MenuRight,
     MenuUp, access_key_text, access_text, assign_access, fixed_by_path, glyph_for, submenu_chevron,
 };
+use crate::keynav::step_around;
 use crate::settings::{FAVORITES_MAX, Settings, SettingsStore};
 use crate::shell::{Access, Place, PlaceKind};
 use crate::theme::{self, UiFont as _};
@@ -829,7 +829,8 @@ impl Workspace {
             let mapped = matches!(kind, Some(PlaceKind::Drive { remote: true, .. }));
             let drive = matches!(kind, Some(PlaceKind::Drive { remote: false, .. }));
             let net_place = shares.iter().any(|p| p == path);
-            if mapped {
+            let location = mapped && crate::place_names::is_network_location(path);
+            if mapped && !location {
                 items.push(row(
                     t!("sidebar.disconnect_drive"),
                     SidebarAction::DisconnectDrive(place.clone()),
@@ -864,7 +865,7 @@ impl Workspace {
                     SidebarAction::ToggleSearchNetwork(place.clone()),
                 ));
             }
-            if net_place {
+            if net_place || location {
                 items.push(row(
                     t!("sidebar.forget_share"),
                     SidebarAction::ForgetShare(place.clone()),
@@ -1196,12 +1197,7 @@ impl Workspace {
         if count == 0 {
             return;
         }
-        menu.highlighted = Some(match (menu.highlighted, forward) {
-            (None, true) => 0,
-            (None, false) => count - 1,
-            (Some(ix), true) => (ix + 1) % count,
-            (Some(ix), false) => (ix + count - 1) % count,
-        });
+        menu.highlighted = Some(step_around(menu.highlighted, count, forward));
         cx.notify();
     }
 
@@ -1472,7 +1468,8 @@ impl Workspace {
         let menu = self.menu.as_ref()?;
         let owner = menu.popup.owner();
         let open = self.open_sub_menu_row(cx);
-        let places = Arc::clone(&self.active_view().read(cx).places);
+        let active = self.active_view().read(cx);
+        let (places, known) = (Arc::clone(&active.places), Arc::clone(&active.known));
         let mut rows: Vec<AnyElement> = Vec::with_capacity(menu.items.len() * 2);
         for (ix, (label, action)) in menu.items.iter().enumerate() {
             if line_before(&menu.items, ix) {
@@ -1491,9 +1488,10 @@ impl Workspace {
             let action = action.clone();
             let history = match &action {
                 SidebarAction::HistoryJump { loc, .. }
-                | SidebarAction::TimelineStep { loc, .. } => {
-                    Some(loc.as_folder().and_then(|path| Root::of(path, &places)))
-                }
+                | SidebarAction::TimelineStep { loc, .. } => Some(
+                    loc.as_folder()
+                        .and_then(|path| Root::of(path, &places, &known)),
+                ),
                 _ => None,
             };
             // Where a history folder is, so two folders of the same name tell apart.
@@ -1503,8 +1501,8 @@ impl Workspace {
             // "Expand to open folder" in the menu of the sidebar's empty space has its check, and
             // "Show all as list" in the Favorites heading's.
             let checked = menu_checked(&action);
-            // A history folder is drawn as a folder, or as the drive or server it is; the other
-            // rows get their command's icon.
+            // A history folder is drawn as a folder, or as the drive, server or known folder it is;
+            // the other rows get their command's icon.
             let glyph = if history.is_some() {
                 None
             } else {

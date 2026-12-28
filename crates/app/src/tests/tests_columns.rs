@@ -7,6 +7,7 @@
 
 use gpui::{Modifiers, MouseButton, Pixels, point, px};
 
+use super::kit::bounds as drawn;
 use super::*;
 use crate::folder_views::FolderViewStore;
 use crate::prefs::Col;
@@ -427,6 +428,39 @@ fn fitting_all_columns_at_once(cx: &mut TestAppContext) {
     assert_eq!(crate::prefs::width(Col::Type), wide);
 }
 
+/// #2752: a size is written as large as the type and the date beside it, and fitting the column
+/// measures it at that size.
+#[gpui::test]
+fn sizes_are_as_large_as_the_other_details(cx: &mut TestAppContext) {
+    const BYTES: u64 = 10_000_000_000;
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\f", vec![file("big.bin", BYTES)]);
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\f");
+    wait_until(cx, &view, "load", loaded(r"C:\f"));
+    cx.simulate_resize(gpui::size(px(1600.), px(800.)));
+    app_wide_columns(cx);
+    apply_prefs(cx);
+    // In whole KB, so long that its width isn't the column's narrowest.
+    arke_core::format::set_kb_column(true);
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let text = arke_core::format::format_size_column(BYTES);
+    let size = drawn(cx, format!("size:big.bin:{text}").leak());
+    // Neither cell is given a height: each is its line of text.
+    assert_eq!(size.size.height, drawn(cx, "cell-type").size.height);
+
+    cx.dispatch_action(crate::explorer::FitColumns);
+    cx.run_until_parked();
+    // The test text system draws every character 0.6 em wide.
+    let chars = f32::from(u16::try_from(text.chars().count()).unwrap());
+    let want = px(chars * 12. * 0.6) + px(4.);
+    let fitted = crate::prefs::width(Col::Size);
+    assert!(
+        fitted >= want && fitted <= want + px(1.),
+        "{fitted:?} for {want:?} of {text}"
+    );
+}
+
 /// #1398: the header's menu starts, as File Explorer's, with "Size column to fit" for the column
 /// right-clicked and "Size all columns to fit", then a separator. The first sizes only that
 /// column; past the last column there is none, and it is greyed.
@@ -502,12 +536,6 @@ fn the_header_menu_sizes_the_column_clicked(cx: &mut TestAppContext) {
     assert_eq!(rows[0].0, t!("menu.fit_column").into_owned());
     assert!(!rows[0].1, "greyed past the last column");
     assert!(rows[1].1, "all columns can still be sized");
-}
-
-/// Painted bounds of `selector`, which must be drawn.
-fn drawn(cx: &mut VisualTestContext, selector: &'static str) -> gpui::Bounds<Pixels> {
-    cx.debug_bounds(selector)
-        .unwrap_or_else(|| panic!("{selector} is not drawn"))
 }
 
 /// Drags the preview pane's edge (its left border) by `dx`.

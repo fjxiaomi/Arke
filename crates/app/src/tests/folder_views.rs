@@ -7,9 +7,10 @@
 use gpui::AppContext;
 use std::sync::Arc;
 
+use super::kit::{change as change_settings, draw_and_click as click};
 use super::*;
 use crate::explorer::ViewMode;
-use crate::folder_views::{FolderView, FolderViewStore, MAX_FOLDERS, Picked};
+use crate::folder_views::{FolderView, FolderViewStore, Picked};
 use crate::settings::SettingsStore;
 
 fn view_mode(view: &Entity<Explorer>, cx: &mut VisualTestContext) -> ViewMode {
@@ -26,11 +27,6 @@ fn remembered(cx: &mut VisualTestContext, path: &str) -> Option<FolderView> {
 
 fn remembered_count(cx: &mut VisualTestContext) -> usize {
     cx.update(|_, cx| FolderViewStore::global(cx).read(cx).len())
-}
-
-fn change_settings(cx: &mut VisualTestContext, f: impl FnOnce(&mut crate::settings::Settings)) {
-    cx.update(|_, cx| SettingsStore::global(cx).update(cx, |s, cx| s.update(f, cx)));
-    cx.run_until_parked();
 }
 
 fn go(view: &Entity<Explorer>, cx: &mut VisualTestContext, path: &str) {
@@ -174,7 +170,7 @@ fn setting_off_keeps_views_per_tab(cx: &mut TestAppContext) {
     // default (Details) follows.
     change_settings(cx, |s| {
         s.default_view = ViewMode::Columns;
-        s.sort_by = crate::settings::SortBy::Modified;
+        s.sort_by = SortColumn::Modified;
     });
     assert_eq!(view_mode(&view, cx), ViewMode::Columns);
     assert_eq!(sort_of(&view, cx), (SortColumn::Size, false));
@@ -209,7 +205,7 @@ fn defaults_reach_folders_without_a_remembered_view(cx: &mut TestAppContext) {
     assert_eq!(sort_of(&view, cx), (SortColumn::Name, true));
     change_settings(cx, |s| {
         s.default_view = ViewMode::Details;
-        s.sort_by = crate::settings::SortBy::Size;
+        s.sort_by = SortColumn::Size;
     });
     assert_eq!(view_mode(&view, cx), ViewMode::Icons, "A keeps its view");
     assert_eq!(sort_of(&view, cx), (SortColumn::Name, true), "and its sort");
@@ -368,9 +364,10 @@ fn reset_forgets_every_folder(cx: &mut TestAppContext) {
     assert_eq!(view_mode(&view, cx), ViewMode::Details);
 }
 
-/// Past the cap the least recently used folder is forgotten and opens with the defaults again.
+/// #2879: a folder opens as it was left, however many others got a view of their own since.
 #[gpui::test]
-fn oldest_folder_is_forgotten_past_the_cap(cx: &mut TestAppContext) {
+fn a_folder_is_remembered_after_thousands_of_others(cx: &mut TestAppContext) {
+    const OTHERS: usize = 3000;
     let (view, cx) = setup(cx, two_folders(), Arc::default(), r"C:\a");
     wait_until(cx, &view, "load a", loaded(r"C:\a"));
     cx.simulate_keystrokes("ctrl-shift-2");
@@ -385,15 +382,14 @@ fn oldest_folder_is_forgotten_past_the_cap(cx: &mut TestAppContext) {
     };
     cx.update(|_, cx| {
         FolderViewStore::global(cx).update(cx, |s, cx| {
-            for n in 0..MAX_FOLDERS {
+            for n in 0..OTHERS {
                 s.record(Path::new(&format!(r"D:\other{n}")), icons, cx);
             }
         });
     });
-    assert_eq!(remembered_count(cx), MAX_FOLDERS);
-    assert_eq!(remembered(cx, r"C:\a"), None);
+    assert_eq!(remembered_count(cx), OTHERS + 1);
     go(&view, cx, r"C:\a");
-    assert_eq!(view_mode(&view, cx), ViewMode::Details);
+    assert_eq!(view_mode(&view, cx), ViewMode::Icons);
 }
 
 /// The same folder written with another case or a trailing separator is one entry.
@@ -533,12 +529,9 @@ fn remembered_views_survive_a_restart(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-shift-2");
     // Past the save delay; the writer thread then writes the file
     cx.executor().advance_clock(Duration::from_secs(1));
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while crate::folder_views::peek_file(&file).is_empty() {
-        assert!(Instant::now() < deadline, "folder views were not saved");
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait(cx, "folder views were not saved", |_| {
+        !crate::folder_views::peek_file(&file).is_empty()
+    });
 
     // "Restart": a fresh store reads the file, a new window opens A the remembered way
     cx.update(|_, cx| {
@@ -675,18 +668,6 @@ fn look(
 /// The defaults in Settings, in [`look`].
 const DEFAULT_LOOK: (ViewMode, (SortColumn, bool), bool, bool) =
     (ViewMode::Details, (SortColumn::Name, true), false, false);
-
-/// Clicks `id`.
-fn click(cx: &mut VisualTestContext, id: &'static str) {
-    cx.update(|window, _| window.refresh());
-    cx.run_until_parked();
-    let at = cx
-        .debug_bounds(id)
-        .unwrap_or_else(|| panic!("{id} should be drawn"))
-        .center();
-    cx.simulate_click(at, gpui::Modifiers::none());
-    cx.run_until_parked();
-}
 
 /// Clicks `id` in the Sort flyout, opened for it and closed again.
 fn in_sort_flyout(view: &Entity<Explorer>, cx: &mut VisualTestContext, id: &'static str) {

@@ -8,7 +8,9 @@
 
 use gpui::{Modifiers, MouseButton, Pixels, Point, ScrollDelta, ScrollEvent, point, px};
 
+use super::kit::{double_click_at as double_click, draw as redraw, mouse_up_at as release};
 use super::*;
+use crate::explorer::HoverList as _;
 use crate::prefs::ViewColumn;
 use crate::settings::{ColumnViewWidths, SettingsStore};
 
@@ -99,29 +101,6 @@ fn drag_by(cx: &mut VisualTestContext, at: Point<Pixels>, dx: Pixels) {
         Modifiers::none(),
     );
     cx.simulate_mouse_move(point(at.x + dx, at.y), MouseButton::Left, Modifiers::none());
-    cx.run_until_parked();
-}
-
-fn release(cx: &mut VisualTestContext, at: Point<Pixels>) {
-    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
-    cx.run_until_parked();
-}
-
-fn double_click(cx: &mut VisualTestContext, at: Point<Pixels>) {
-    cx.simulate_click(at, Modifiers::none());
-    cx.simulate_event(gpui::MouseDownEvent {
-        button: MouseButton::Left,
-        position: at,
-        modifiers: Modifiers::none(),
-        click_count: 2,
-        first_mouse: false,
-    });
-    cx.simulate_event(gpui::MouseUpEvent {
-        button: MouseButton::Left,
-        position: at,
-        modifiers: Modifiers::none(),
-        click_count: 2,
-    });
     cx.run_until_parked();
 }
 
@@ -702,12 +681,6 @@ fn a_pinned_tab_blocks_navigation_but_not_the_levels_list(cx: &mut TestAppContex
         Some(PathBuf::from(r"C:\m\one")),
         "and the folder stays"
     );
-}
-
-/// Draws the window again, so debug bounds follow the latest state.
-fn redraw(cx: &mut VisualTestContext) {
-    cx.update(|window, _| window.refresh());
-    cx.run_until_parked();
 }
 
 fn drive(label: &str, root: &str, remote: bool) -> Place {
@@ -1524,4 +1497,96 @@ fn leaving_the_column_view_drops_every_watch(cx: &mut TestAppContext) {
     wait_shell_in(cx, "the watches stopped", || {
         levels.iter().all(|dir| fs.watcher_count(dir) == 0)
     });
+}
+
+/// #2593: a right click on an item left of the current column opens that item's menu, whose
+/// commands act on it, and the folder shown stays.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn a_level_row_has_its_items_menu(cx: &mut TestAppContext) {
+    let (shell, view, _ws, cx) = drop_columns(cx);
+    let menu = |cx: &mut VisualTestContext, row: &str| {
+        super::side_menus::right_click(cx, row);
+        let labels = menu_labels(&view, cx).expect("the menu is open");
+        let delete = t!("menu.delete");
+        assert!(
+            labels.iter().any(|label| label.contains(&*delete)),
+            "the folder's menu: {labels:?}"
+        );
+    };
+    menu(cx, "parent-row-2");
+    run_command(&view, cx, MenuCommand::Copy);
+    wait_shell_in(cx, "copied", || shell.clipboard().is_some());
+    let copied = shell.clipboard().unwrap();
+    assert_eq!(copied.paths, [PathBuf::from(r"C:\m\b.txt")]);
+
+    menu(cx, "parent-row-0");
+    run_command(&view, cx, MenuCommand::Delete);
+    wait_shell_in(cx, "deleted", || !shell.ops().is_empty());
+    assert_eq!(
+        shell.ops(),
+        [FileOp::Delete {
+            paths: vec![PathBuf::from(r"C:\m\aaa")],
+            recycle: true,
+        }]
+    );
+    let here = view.update(cx, |v, _| v.current_path().map(Path::to_path_buf));
+    assert_eq!(here, Some(PathBuf::from(r"C:\m\one")));
+}
+
+/// #2593: Rename on such an item edits its name where it is.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn a_level_row_is_renamed_in_its_column(cx: &mut TestAppContext) {
+    let (shell, view, _ws, cx) = drop_columns(cx);
+    super::side_menus::right_click(cx, "parent-row-2");
+    run_command(&view, cx, MenuCommand::Rename);
+    redraw(cx);
+    let input = cx.debug_bounds("rename-box").expect("the name is edited");
+    let row = cx.debug_bounds("parent-row-2").expect("drawn");
+    assert!(row.contains(&input.center()), "{input:?} in {row:?}");
+    cx.simulate_input("c");
+    cx.simulate_keystrokes("enter");
+    wait_shell_in(cx, "renamed", || !shell.ops().is_empty());
+    assert_eq!(
+        shell.ops(),
+        [FileOp::Rename {
+            path: PathBuf::from(r"C:\m\b.txt"),
+            new_name: "c.txt".into(),
+        }]
+    );
+}
+
+/// #2593: the keyboard is for the folder clicked left of the current column, a level further up
+/// too, until something is selected in the current one.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn the_keyboard_is_for_the_level_row_clicked(cx: &mut TestAppContext) {
+    let (fs, shell, view, cx) = open_deep(cx);
+    fs.insert_dir(r"C:\a\b\c\other", vec![file("o.txt", 1)]);
+    let copied = |cx: &mut VisualTestContext, path: &str| {
+        cx.simulate_keystrokes("ctrl-c");
+        wait_shell_in(cx, path, || {
+            shell
+                .clipboard()
+                .is_some_and(|c| c.paths == [PathBuf::from(path)])
+        });
+    };
+    let other = centre(cx, "parent-row-1");
+    cx.simulate_click(other, Modifiers::none());
+    wait_until(cx, &view, "beside it", loaded(r"C:\a\b\c\other"));
+    redraw(cx);
+    copied(cx, r"C:\a\b\c\other");
+
+    // Up to a folder above: the one clicked, not the one it was left by.
+    bring_in(&view, cx, "ancestor-1-column");
+    let c = wait_drawn(cx, "ancestor-1-row-0").center();
+    cx.simulate_click(c, Modifiers::none());
+    wait_until(cx, &view, "above", loaded(r"C:\a\b\c"));
+    redraw(cx);
+    copied(cx, r"C:\a\b\c");
+
+    view.update(cx, |v, cx| v.select_index(0, cx));
+    redraw(cx);
+    copied(cx, r"C:\a\b\c\d");
 }

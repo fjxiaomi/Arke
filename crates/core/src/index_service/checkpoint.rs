@@ -523,7 +523,7 @@ impl Shared {
             log::debug!("global search: {put} changes kept by path recorded again");
         }
         {
-            let mut current = self.delta.write();
+            let mut current = self.delta_mut();
             // Still this index's (nothing else installed one meanwhile).
             if current
                 .as_ref()

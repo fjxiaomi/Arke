@@ -139,6 +139,61 @@ fn an_empty_password_says_when_no_agent_key_was_taken() {
     }
 }
 
+/// #1999: a copy keeps its original's date, up to an SFTP server and an FTP one with MFMT, and
+/// back down.
+#[test]
+fn a_copy_keeps_the_originals_date_both_ways() {
+    let (root, _root) = temp_dir("dates-root");
+    let (cache, _cache) = temp_dir("dates-cache");
+    let source = cache.join("source.txt");
+    std::fs::write(&source, b"abc").unwrap();
+    let then = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    arke_core::fs::set_modified(&source, then).unwrap();
+    let modified = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+    let hub = remotes(&cache);
+
+    for kind in ["sftp", "ftp"] {
+        let folder = root.join(kind);
+        std::fs::create_dir(&folder).unwrap();
+        let port = if kind == "sftp" {
+            serve(folder.clone(), 9)
+        } else {
+            serve_ftp(
+                folder.clone(),
+                FtpOptions {
+                    mfmt: true,
+                    ..FtpOptions::default()
+                },
+            )
+            .port
+        };
+        let url =
+            RemoteUrl::from_path(Path::new(&format!("{kind}://{USER}@127.0.0.1:{port}/"))).unwrap();
+        if let Err(RemoteError::HostKeyUnknown(key)) = hub.list(&url) {
+            hub.trust(&key).unwrap();
+        }
+        hub.sign_in(&url, Some(PASSWORD.into()), false).unwrap();
+
+        let mut data: &[u8] = b"abc";
+        hub.upload_file(&source, &url.join("up.txt"), &mut data, 3, &NoProgress)
+            .unwrap();
+        assert_eq!(modified(&folder.join("up.txt")), then, "{kind}");
+        hub.mkdir(&url.join("dir")).unwrap();
+        hub.set_modified(&url.join("dir"), then);
+        assert_eq!(modified(&folder.join("dir")), then, "{kind}");
+
+        let listed = hub.stat(&url.join("up.txt")).unwrap().modified;
+        assert!(listed.is_some(), "{kind}");
+        let down = cache.join(format!("{kind}-down.txt"));
+        // Over a file that is there, too.
+        for _ in 0..2 {
+            hub.download_file(&url.join("up.txt"), &down, listed, &NoProgress)
+                .unwrap();
+            assert_eq!(Some(modified(&down)), listed, "{kind}");
+        }
+    }
+}
+
 #[test]
 fn browses_and_changes_a_real_sftp_server() {
     let (root, _root) = temp_dir("root");
@@ -228,7 +283,7 @@ fn browses_and_changes_a_real_sftp_server() {
         .unwrap();
     assert!(root.join("new").join("moved.bin").is_file());
     let down = cache.join("down.bin");
-    hub.download_file(&url.join("new/moved.bin"), &down, &NoProgress)
+    hub.download_file(&url.join("new/moved.bin"), &down, None, &NoProgress)
         .unwrap();
     assert_eq!(std::fs::read(&down).unwrap(), b"uploaded bytes");
     hub.delete(&url.join("new"), &NoProgress).unwrap();
@@ -623,7 +678,7 @@ fn browses_and_changes_an_ftp_server_in_every_listing_layout() {
         )
         .unwrap();
         let down = cache.join("down.bin");
-        hub.download_file(&url.join("new/moved.bin"), &down, &NoProgress)
+        hub.download_file(&url.join("new/moved.bin"), &down, None, &NoProgress)
             .unwrap();
         assert_eq!(std::fs::read(&down).unwrap(), b"second");
         hub.delete(&url.join("new"), &NoProgress).unwrap();
@@ -750,7 +805,7 @@ fn an_ftp_download_stops_at_a_cancel_and_leaves_nothing() {
     hub.sign_in(&url, Some(PASSWORD.into()), false).unwrap();
     let dest = cache.join("big.bin");
     let started = std::time::Instant::now();
-    let result = hub.download_file(&url.join("big.bin"), &dest, &StopAfter::new(8_000));
+    let result = hub.download_file(&url.join("big.bin"), &dest, None, &StopAfter::new(8_000));
     assert!(matches!(result, Err(RemoteError::Cancelled)), "{result:?}");
     assert!(started.elapsed() < std::time::Duration::from_millis(1500));
     assert!(!dest.exists(), "a download that stopped is not kept");
@@ -924,7 +979,7 @@ fn up_and_down(hub: &Remotes, url: &RemoteUrl, cache: &Path) {
     });
     let dest = cache.join("big.bin");
     median("256 MB down", 7, &|| {
-        hub.download_file(&file, &dest, &NoProgress).unwrap();
+        hub.download_file(&file, &dest, None, &NoProgress).unwrap();
     });
 }
 
@@ -1188,7 +1243,7 @@ fn a_real_phone_takes_every_change() {
     holds("listed again, asked anew", &mine, &all);
     let dest = cache.join("back.bin");
     does("read the 24 MB back", &|| {
-        hub.download_file(&mine.join("big.bin"), &dest, &NoProgress)
+        hub.download_file(&mine.join("big.bin"), &dest, None, &NoProgress)
     });
     step(
         "it is the same",
@@ -1212,7 +1267,7 @@ fn a_real_phone_takes_every_change() {
     does("copy into a folder", &|| {
         // As the shell does it: by way of the PC.
         let here = cache.join("copied.txt");
-        hub.download_file(&b, &here, &NoProgress)?;
+        hub.download_file(&b, &here, None, &NoProgress)?;
         write(&inner.join(&name), &std::fs::read(&here)?, &NoProgress)
     });
     holds("the copy is there", &inner, &[&name]);

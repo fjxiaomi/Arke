@@ -107,9 +107,9 @@ impl SavedWorkspace {
         }
     }
 
-    /// Whether it has `tab`'s folders in a pinned tab.
+    /// Whether it has what `tab` shows in a pinned tab.
     pub(crate) fn has_pinned(&self, tab: &SessionTab) -> bool {
-        self.tabs.iter().any(|t| t.pinned && same_folders(t, tab))
+        self.tabs.iter().any(|t| t.pinned && t.shows_same(tab))
     }
 
     /// Takes the tabs of a window. Returns whether that changed anything.
@@ -137,22 +137,12 @@ fn put_in_front(tabs: Vec<SessionTab>, into: &mut SavedWorkspace) {
     }
 }
 
-/// Whether two tabs show the same folders, however they are spelled.
-fn same_folders(a: &SessionTab, b: &SessionTab) -> bool {
-    a.page == b.page
-        && a.panes.len() == b.panes.len()
-        && a.panes
-            .iter()
-            .zip(&b.panes)
-            .all(|(a, b)| arke_core::path::same(a, b))
-}
-
 /// Why a name can't be used. Display is the localized message shown under the name field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum NameProblem {
-    #[error("{}", rust_i18n::t!("workspaces.name_empty"))]
+    #[error("{}", t!("workspaces.name_empty"))]
     Empty,
-    #[error("{}", rust_i18n::t!("workspaces.name_taken"))]
+    #[error("{}", t!("workspaces.name_taken"))]
     Taken,
 }
 
@@ -203,7 +193,7 @@ impl Workspaces {
         let mut at = (kept.split.as_ref()).map_or(kept.tabs.len(), |split| split.right_from);
         for tab in &session.tabs {
             let there = |t: &SessionTab| {
-                same_folders(t, tab) && (tab.searches.is_empty() || t.searches == tab.searches)
+                t.shows_same(tab) && (tab.searches.is_empty() || t.searches == tab.searches)
             };
             if kept.tabs.iter().any(there) {
                 continue;

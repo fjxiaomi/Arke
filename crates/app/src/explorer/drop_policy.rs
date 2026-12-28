@@ -948,7 +948,8 @@ fn offers_for(input: &DropInput<'_>, dest: Dest<'_>) -> Allowed {
     let held = input.source == Source::External && input.payload.in_temp;
     let on_disk = !held && input.source != Source::Virtual;
     Allowed {
-        copy: input.allowed.copy,
+        // A program that gives such files away may let them only be moved (#2499).
+        copy: input.allowed.copy || (held && input.allowed.moves),
         // Where they are already, a move would do nothing.
         moves: input.allowed.moves && on_disk && !dest.here,
         links: input.allowed.links && on_disk && dest.kind.in_shell(),
@@ -1851,6 +1852,24 @@ mod tests {
                 "files held in the temp folder copy",
                 drag(External, ROW).in_temp(),
                 takes(COPY, INTO, COPY_TO),
+            ),
+            (
+                "files held in the temp folder copy from a program that only lets them be moved",
+                drag(External, ROW).in_temp().allowing(Allowed {
+                    copy: false,
+                    moves: true,
+                    links: true,
+                }),
+                takes(COPY, INTO, COPY_TO),
+            ),
+            (
+                "files held in the temp folder stay when their program only allows shortcuts",
+                drag(External, ROW).in_temp().allowing(Allowed {
+                    copy: false,
+                    moves: false,
+                    links: true,
+                }),
+                refuses(Some(NO_TARGET)),
             ),
             (
                 "files held in the temp folder copy with Shift",
@@ -2947,12 +2966,12 @@ mod tests {
         for locale in arke_lang::codes() {
             for label in labels {
                 let key = label.key();
-                let text = rust_i18n::t!(key, locale = locale, dest = "@@").into_owned();
+                let text = t!(key, locale = locale, dest = "@@").into_owned();
                 assert!(!text.is_empty() && !text.contains(key), "{locale}: {key}");
                 assert_eq!(text.contains("@@"), label.takes_dest(), "{locale}: {key}");
             }
             for key in ["dnd.keys", "dnd.keys_delete"] {
-                let text = rust_i18n::t!(key, locale = locale).into_owned();
+                let text = t!(key, locale = locale).into_owned();
                 assert!(!text.is_empty() && !text.contains(key), "{locale}: {key}");
             }
         }

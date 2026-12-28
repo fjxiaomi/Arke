@@ -7,7 +7,7 @@
 //! the plain system queries are here.
 
 pub mod app_id;
-pub(crate) mod assoc;
+pub mod assoc;
 pub(crate) mod bin_evict;
 pub(crate) mod bin_usage;
 pub mod bitlocker;
@@ -780,6 +780,26 @@ pub fn drives_now() -> Option<Vec<(PathBuf, u32)>> {
     (!drives.is_empty()).then_some(drives)
 }
 
+/// The folder Windows keeps the user's network locations in, each a folder shortcut in it: known
+/// for as long as Arke runs. A shell call the first time; background thread.
+pub fn network_locations_folder() -> Option<&'static Path> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_NetHood, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath};
+    static FOLDER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    FOLDER
+        .get_or_init(|| {
+            // SAFETY: a plain call with a constant id; the string it returns is freed below.
+            let raw = unsafe { SHGetKnownFolderPath(&FOLDERID_NetHood, KF_FLAG_DONT_VERIFY, None) }
+                .ok()?;
+            // SAFETY: a NUL-terminated string the shell just returned, not yet freed.
+            let path = unsafe { raw.to_string() }.ok().map(PathBuf::from);
+            // SAFETY: allocated by the shell with the COM task allocator; freed once, here.
+            unsafe { CoTaskMemFree(Some(raw.0 as *const _)) };
+            path
+        })
+        .as_deref()
+}
+
 /// Fixed drive roots (`C:\`). Only asks for the drive type, no disk access; fine on the UI thread.
 pub fn fixed_drive_roots() -> Vec<PathBuf> {
     roots_of_type(DRIVE_FIXED)
@@ -880,6 +900,58 @@ pub fn read_reg_dword(
     }
     .is_ok()
     .then_some(data)
+}
+
+/// A `REG_BINARY` value, or `None`.
+fn read_reg_binary(
+    root: windows::Win32::System::Registry::HKEY,
+    key: &str,
+    value: &str,
+) -> Option<Vec<u8>> {
+    use windows::Win32::System::Registry::{RRF_RT_REG_BINARY, RegGetValueW};
+    let (key, value) = (wide(key), wide(value));
+    let mut bytes = 0u32;
+    // SAFETY: both names are NUL-terminated; this call only reads the size.
+    let sized = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_BINARY,
+            None,
+            None,
+            Some(&raw mut bytes),
+        )
+    };
+    if sized.is_err() || bytes == 0 {
+        return None;
+    }
+    let mut data = vec![0u8; bytes as usize];
+    // SAFETY: `data` holds `bytes` bytes; the names are NUL-terminated.
+    let read = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(data.as_mut_ptr().cast()),
+            Some(&raw mut bytes),
+        )
+    };
+    read.is_ok().then_some(data)
+}
+
+/// What File Explorer's settings say about naming new shortcuts (#2736): its `link` value, and the
+/// `ShortcutNameTemplate` of its naming templates. Read only.
+pub fn shortcut_naming() -> (Option<Vec<u8>>, Option<String>) {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+    const EXPLORER: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer";
+    let templates = format!(r"{EXPLORER}\NamingTemplates");
+    (
+        read_reg_binary(HKEY_CURRENT_USER, EXPLORER, "link"),
+        read_reg_string(HKEY_CURRENT_USER, &templates, "ShortcutNameTemplate"),
+    )
 }
 
 /// A string value from the registry (`REG_SZ` or `REG_EXPAND_SZ`, unexpanded), or `None`.

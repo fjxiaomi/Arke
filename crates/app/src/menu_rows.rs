@@ -28,6 +28,7 @@ use gpui::RenderImage;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use crate::media::MenuIcon;
 use crate::menu_pin_looks::{picture, pixels, same};
 use crate::shell::Access;
 use crate::shell::menu_handler::{BARE_KIND, is_plain_kind};
@@ -61,7 +62,7 @@ pub(crate) struct Row {
     pub(crate) submenu: bool,
     pub(crate) enabled: bool,
     pub(crate) access: Option<Access>,
-    pub(crate) icon: Option<Arc<RenderImage>>,
+    pub(crate) icon: Option<MenuIcon>,
     /// It was read on its own beside the Windows menu, which leaves it out (#809): it may come
     /// after that one is in.
     pub(crate) apart: bool,
@@ -327,7 +328,7 @@ pub(crate) fn known_items(of: impl Fn(&str) -> bool) -> Vec<Row> {
 }
 
 /// The icon the item known by `text` had in the last menu with it.
-pub(crate) fn icon(text: &str) -> Option<Arc<RenderImage>> {
+pub(crate) fn icon(text: &str) -> Option<MenuIcon> {
     let memory = MEMORY.lock();
     let found = memory
         .kinds
@@ -377,7 +378,7 @@ impl Memory {
         }
     }
 
-    fn icons(&self) -> impl Iterator<Item = &Arc<RenderImage>> {
+    fn icons(&self) -> impl Iterator<Item = &MenuIcon> {
         let rows = self.kinds.iter().flat_map(|(_, layout)| layout.rows());
         rows.filter_map(|(_, row)| row.icon.as_ref())
     }
@@ -392,10 +393,11 @@ impl Memory {
             else {
                 continue;
             };
-            let have = self.icons().find(|have| Arc::ptr_eq(have, icon));
-            let have = have.or_else(|| self.icons().find(|have| same(have, icon)));
+            let new = icon.original();
+            let have = (self.icons()).find(|have| Arc::ptr_eq(have.original(), new));
+            let have = have.or_else(|| self.icons().find(|have| same(have.original(), new)));
             if let Some(have) = have {
-                *icon = Arc::clone(have);
+                *icon = have.clone();
             }
         }
     }
@@ -403,6 +405,7 @@ impl Memory {
     fn bytes(&self) -> usize {
         let mut seen = HashSet::new();
         self.icons()
+            .map(MenuIcon::original)
             .filter(|icon| seen.insert(Arc::as_ptr(icon)))
             .map(|icon| icon.as_bytes(0).map_or(0, <[u8]>::len))
             .sum()
@@ -527,15 +530,16 @@ fn to_text(kinds: &[(String, Layout)]) -> serde_json::Result<String> {
     let kinds: Vec<&(String, Layout)> = kinds.iter().filter(|(kind, _)| is_plain(kind)).collect();
     let mut icons: Vec<&Arc<RenderImage>> = Vec::new();
     for (_, row) in kinds.iter().flat_map(|(_, layout)| layout.rows()) {
-        if let Some(icon) = &row.icon
+        if let Some(icon) = row.icon.as_ref().map(MenuIcon::original)
             && pixels(icon, ICON_SIDE).is_some()
             && !icons.iter().any(|have| Arc::ptr_eq(have, icon))
         {
             icons.push(icon);
         }
     }
-    let number_of = |icon: &Arc<RenderImage>| -> Option<usize> {
-        icons.iter().position(|have| Arc::ptr_eq(have, icon))
+    let number_of = |icon: &MenuIcon| -> Option<usize> {
+        let of = |have: &&Arc<RenderImage>| Arc::ptr_eq(have, icon.original());
+        icons.iter().position(of)
     };
     let mut kinds: Vec<SavedKind> = kinds
         .iter()
@@ -582,14 +586,12 @@ fn from_text(text: &[u8]) -> Option<Vec<(String, Layout)>> {
         .map(|(w, h, hex)| {
             let bytes = arke_core::format::from_hex(&hex)?;
             let whole = bytes.len() == usize::from(w) * usize::from(h) * 4;
-            picture(w, h, bytes, ICON_SIDE).filter(|_| whole)
+            let picture = picture(w, h, bytes, ICON_SIDE).filter(|_| whole)?;
+            Some(MenuIcon::new(picture))
         })
         .collect::<Option<Vec<_>>>()?;
     let row = |row: SavedRow| Row {
-        access: row.access.filter(|access| {
-            let in_text = |at: usize| at < row.text.len() && row.text.is_char_boundary(at);
-            access.at.is_none_or(in_text)
-        }),
+        access: row.access.filter(|access| access.fits(&row.text)),
         icon: row.icon.and_then(|ix| icons.get(ix).cloned()),
         text: row.text,
         submenu: row.submenu,
@@ -656,8 +658,8 @@ mod tests {
             .collect()
     }
 
-    fn icon(fill: u8) -> Arc<RenderImage> {
-        picture(2, 2, vec![fill; 16], ICON_SIDE).unwrap()
+    fn icon(fill: u8) -> MenuIcon {
+        MenuIcon::new(picture(2, 2, vec![fill; 16], ICON_SIDE).unwrap())
     }
 
     /// The next menu opens with what this one had, in its order; what didn't come back isn't in
@@ -801,7 +803,8 @@ mod tests {
         };
         assert!(row.submenu && !row.enabled && row.apart);
         assert_eq!(row.access.map(|a| (a.key, a.at)), Some(('s', Some(0))));
-        assert!(same(row.icon.as_ref().unwrap(), &icon(9)));
+        let written = row.icon.as_ref().unwrap();
+        assert!(same(written.original(), icon(9).original()));
     }
 
     /// A damaged file or one of another format is ignored; what is odd in one is left out.

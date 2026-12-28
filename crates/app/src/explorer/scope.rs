@@ -35,7 +35,6 @@ use gpui::{
     MouseButton, MouseDownEvent, Pixels, SharedString, Window, actions, anchored, deferred, div,
     prelude::*, svg,
 };
-use rust_i18n::t;
 
 use super::filters::PanelGeometry;
 use super::search_select::Fresh;
@@ -43,6 +42,7 @@ use super::{Explorer, ExplorerEvent};
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::global_search::{Found, GlobalSearch};
+use crate::keynav::step_around;
 use crate::theme::{self, UiFont as _};
 use crate::workspace::TooltipBelowExt as _;
 
@@ -203,6 +203,8 @@ pub(super) fn panel_heading(
     label: impl Into<SharedString>,
     trailing: Option<AnyElement>,
 ) -> impl IntoElement {
+    let label = label.into();
+    let id = SharedString::from(format!("panel-heading-{label}"));
     div()
         .flex()
         .items_center()
@@ -214,7 +216,7 @@ pub(super) fn panel_heading(
                 .text_size(theme::fs_12())
                 .font_weight(theme::FW_STRONG)
                 .text_color(theme::text_muted())
-                .child(label.into()),
+                .child(crate::a11y::readable(id, label)),
         )
         .children(trailing)
 }
@@ -293,6 +295,8 @@ fn to_results(found: Found, generation: arke_core::service::Gen) -> SearchResult
         truncated: false,
         contents: false,
         read: 0,
+        unread: 0,
+        missing: 0,
         similar,
     }
 }
@@ -578,8 +582,13 @@ impl Explorer {
             let count = self.menu_choices(facet).len().max(1);
             self.panel.menu_keys = true;
             match mv {
-                Move::Up => self.panel.menu_cursor = (self.panel.menu_cursor + count - 1) % count,
-                Move::Down => self.panel.menu_cursor = (self.panel.menu_cursor + 1) % count,
+                Move::Up => {
+                    self.panel.menu_cursor =
+                        step_around(Some(self.panel.menu_cursor), count, false);
+                }
+                Move::Down => {
+                    self.panel.menu_cursor = step_around(Some(self.panel.menu_cursor), count, true);
+                }
                 Move::Home => self.panel.menu_cursor = 0,
                 Move::End => self.panel.menu_cursor = count - 1,
                 // Like a menu bar: the neighbouring filter's menu opens instead.
@@ -1414,13 +1423,10 @@ impl Explorer {
     /// segment is too narrow to hold its name and "Ctrl+Shift+F" side by side. A scope whose key
     /// was cleared leaves its place empty, so the others stay under their segments.
     fn scope_keys_row(keys: [Option<String>; 3]) -> AnyElement {
-        let cells = keys.map(|key| {
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .justify_center()
-                .children(key.map(crate::components::Keycap::new))
+        let cells = keys.into_iter().enumerate().map(|(ix, key)| {
+            div().flex_1().min_w_0().flex().justify_center().children(
+                key.map(|key| crate::components::Keycap::new(key).readable(("scope-key", ix))),
+            )
         });
         // The track's padding and gap, so each key is centered under its segment.
         div()
@@ -1456,6 +1462,16 @@ impl Explorer {
                 cx,
             )
         });
+        let hint = match current {
+            Scope::Here => t!("scope.here_hint").to_string(),
+            Scope::Subfolders => self.search_in_name().map_or_else(
+                || t!("scope.subfolders_hint").to_string(),
+                |name| t!("scope.search_in_hint", name = name).to_string(),
+            ),
+            Scope::Computer => {
+                index_status_text(cx).unwrap_or_else(|| t!("scope.computer_off").into_owned())
+            }
+        };
         let status = div()
             .min_h(theme::s_24())
             .flex()
@@ -1463,16 +1479,12 @@ impl Explorer {
             .gap(theme::s_8())
             .text_size(theme::fs_12())
             .text_color(theme::text_subtle())
-            .child(div().flex_1().min_w_0().child(match current {
-                Scope::Here => t!("scope.here_hint").to_string(),
-                Scope::Subfolders => self.search_in_name().map_or_else(
-                    || t!("scope.subfolders_hint").to_string(),
-                    |name| t!("scope.search_in_hint", name = name).to_string(),
-                ),
-                Scope::Computer => {
-                    index_status_text(cx).unwrap_or_else(|| t!("scope.computer_off").into_owned())
-                }
-            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(crate::a11y::readable("scope-hint", hint)),
+            )
             .when(current == Scope::Computer, |d| {
                 d.children(index_controls(cursor, cx))
             });
@@ -1481,11 +1493,14 @@ impl Explorer {
             .justify_end()
             .text_size(theme::fs_12())
             .text_color(theme::text_subtle())
-            .child(if keyboard {
-                t!("scope.keys_hint").into_owned()
-            } else {
-                t!("scope.open_hint").into_owned()
-            });
+            .child(crate::a11y::readable(
+                "scope-keys-hint",
+                if keyboard {
+                    t!("scope.keys_hint").into_owned()
+                } else {
+                    t!("scope.open_hint").into_owned()
+                },
+            ));
         let panel = div()
             .id("search-panel")
             .key_context(PANEL_CONTEXT)

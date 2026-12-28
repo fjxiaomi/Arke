@@ -141,6 +141,14 @@ pub(crate) fn on() -> bool {
     MARKS.with_borrow(Option::is_some)
 }
 
+/// Whether `window` has the open layout editor.
+pub(crate) fn on_in(window: &Window) -> bool {
+    MARKS.with_borrow(|m| {
+        m.as_ref()
+            .is_some_and(|marks| marks.window == window.window_handle())
+    })
+}
+
 /// `el`, which notes where it is drawn as `mark` while a layout editor is open; as it is
 /// otherwise.
 pub(crate) fn mark<E: ParentElement + Styled>(el: E, mark: Mark) -> E {

@@ -110,6 +110,12 @@ impl SplitFile {
         }
     }
 
+    /// The files `paths` read as one, in that order.
+    #[cfg(windows)]
+    pub(super) fn joined(paths: Vec<PathBuf>) -> Result<Self, ArchiveError> {
+        Ok(Self::new(Arc::new(Parts::measure(paths)?), Arc::default()))
+    }
+
     /// The same file, read from the start with nothing open (for another thread).
     fn fresh(&self) -> Self {
         Self::new(Arc::clone(&self.parts), Arc::clone(&self.tail))

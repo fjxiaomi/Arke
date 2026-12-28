@@ -15,7 +15,6 @@ use arke_core::archive::{self, ExtractProgress, ExtractSummary, archive_kind, fo
 use arke_core::archive_path::{ArchivePath, in_archive};
 use gpui::Context;
 use parking_lot::Mutex;
-use rust_i18n::t;
 
 use crate::explorer::extract_undo::ExtractUndo;
 use crate::explorer::packed::folder_on_disk;
@@ -130,11 +129,14 @@ fn report(ops: &crate::shell::OpProgress, p: ExtractProgress) {
     });
 }
 
-/// The archive is fine but compressed in a way Arke has no reader for.
+/// The archive may well be fine, but Arke's reader for it can't get it out: compressed or
+/// encrypted in a way it doesn't know, or decoded wrongly.
 const fn can_not_read(e: &archive::ArchiveError) -> bool {
     matches!(
         e,
         archive::ArchiveError::UnsupportedMethod { .. }
+            | archive::ArchiveError::Unreadable { .. }
+            | archive::ArchiveError::Locked { .. }
             | archive::ArchiveError::SystemUnsupported { .. }
             | archive::ArchiveError::SystemReaderMissing { .. }
     )
@@ -215,11 +217,11 @@ impl Explorer {
             cx.notify();
             return;
         }
-        let Some(model) = self.model.as_ref() else {
+        let Some(folder) = self.targets_dir() else {
             return;
         };
-        let beside = archive_path.parent().filter(|_| in_archive(&model.path));
-        let parent = beside.unwrap_or(&model.path).to_path_buf();
+        let beside = archive_path.parent().filter(|_| in_archive(folder));
+        let parent = beside.unwrap_or(folder).to_path_buf();
         let work = Extraction {
             archive: archive_path,
             here,
@@ -335,7 +337,7 @@ impl Explorer {
     /// this tab's extraction or compression running now, if any (#407). Items in an archive are
     /// unpacked first, and their zip goes into the folder the archive is in.
     pub(super) fn start_compress(&mut self, targets: &[(PathBuf, bool)], cx: &mut Context<Self>) {
-        if let Some(parent) = self.current_path().map(folder_on_disk) {
+        if let Some(parent) = self.targets_dir().map(folder_on_disk) {
             self.compress_into(targets, parent, cx);
         }
     }
@@ -854,7 +856,6 @@ mod compress_name_tests {
 #[cfg(test)]
 mod windows10_tests {
     use super::{archive, windows10_format};
-    use rust_i18n::t;
 
     /// #858: on Windows 10 a format it has no reader for is said as such, not as a maybe-damaged
     /// file; on Windows 11 the reader's own message stays, and other errors are left alone.

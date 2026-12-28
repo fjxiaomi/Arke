@@ -314,12 +314,9 @@ fn the_drive_letter_is_chosen_in_a_dropdown(cx: &mut TestAppContext) {
     // It is the letter asked for.
     type_in(cx, &t!("net.folder"), r"\\nas\media");
     cx.simulate_keystrokes("enter");
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while ws.update(cx, |ws, _| ws.net_dialog_for_test()).is_some() {
-        cx.run_until_parked();
-        assert!(Instant::now() < deadline, "dialog did not close");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait(cx, "dialog did not close", |cx| {
+        ws.update(cx, |ws, _| ws.net_dialog_for_test()).is_none()
+    });
     assert_eq!(shell.net_connects.lock().last().unwrap().drive, Some('W'));
 }
 
@@ -581,6 +578,74 @@ fn a_server_typed_in_the_address_bar_lists_its_shares(cx: &mut TestAppContext) {
         view.update(cx, |v, _| assert_eq!(names(v), ["docs"], "{server}"));
     }
     assert!(shell.namespace_opened.lock().is_empty());
+    assert!(shell.revealed.lock().is_empty());
+}
+
+/// The shares of a server with a printer and the drivers for it, no folder.
+fn print_server() -> Arc<SharesProbe> {
+    let share = |name: &str, kind| arke_core::net::Share {
+        name: name.into(),
+        kind,
+    };
+    Arc::new(SharesProbe(vec![
+        share("Laser", 1),
+        share("print$", arke_core::net::STYPE_DISKTREE),
+        share("IPC$", 3 | 0x8000_0000),
+    ]))
+}
+
+/// #2758: a server that shares only printers, typed in the address bar, opens in File Explorer,
+/// which lists them. Not one a restored tab comes back on, nor on the way back to it.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "UNC paths")]
+fn a_print_server_typed_in_the_address_bar_opens_in_file_explorer(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_many(r"C:\t", 1);
+    let shell = Arc::new(FakeShell::default());
+    *shell.net_probe.lock() = Some(print_server());
+    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"\\print");
+    wait_until(cx, &view, "the pane's first folder", loaded(r"\\print"));
+    let go = |cx: &mut VisualTestContext, path: &str| {
+        cx.dispatch_action(FocusPathBar);
+        cx.simulate_input(path);
+        cx.simulate_keystrokes("enter");
+        wait_until(cx, &view, path, loaded(path));
+    };
+    go(cx, r"C:\t");
+    cx.dispatch_action(crate::explorer::GoBack);
+    wait_until(cx, &view, "back", loaded(r"\\print"));
+    go(cx, r"C:\t");
+    go(cx, r"\\print");
+    wait_shell_in(cx, "File Explorer", || !shell.revealed.lock().is_empty());
+    assert_eq!(
+        *shell.revealed.lock(),
+        [(PathBuf::from(r"\\print"), false)],
+        "asked for once"
+    );
+}
+
+/// #2758: the same for one opened in a tab of its own, while a request from another program is
+/// handed over where it came in (#2142), not here as well.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "UNC paths")]
+fn a_print_server_opened_in_a_new_tab_opens_in_file_explorer(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_many(r"C:\t", 1);
+    let shell = Arc::new(FakeShell::default());
+    *shell.net_probe.lock() = Some(print_server());
+    let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"C:\t");
+    cx.run_until_parked();
+    ws.update_in(cx, |ws, window, cx| {
+        let target = arke_core::takeover::Target::Folder(PathBuf::from(r"\\asked"));
+        ws.open_external(target, Vec::new(), window, cx);
+    });
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "from another program", loaded(r"\\asked"));
+    ws.update_in(cx, |ws, window, cx| {
+        ws.open_folder_tab(PathBuf::from(r"\\print"), usize::MAX, true, window, cx);
+    });
+    wait_shell_in(cx, "File Explorer", || !shell.revealed.lock().is_empty());
+    assert_eq!(*shell.revealed.lock(), [(PathBuf::from(r"\\print"), false)]);
 }
 
 /// A server's shares are only listed: nothing deletes, renames or moves a share root, or creates

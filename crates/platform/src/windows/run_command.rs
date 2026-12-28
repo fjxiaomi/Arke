@@ -61,7 +61,7 @@ pub fn run(program: &Path, args: &OsStr, dir: &Path) -> Result<(), PlatformError
     debug_assert!(!arke_core::fs::is_ui_thread());
     let path = std::env::var_os("PATH").unwrap_or_default();
     let endings = std::env::var("PATHEXT").unwrap_or_else(|_| ENDINGS.to_owned());
-    let found = on_path(program, &path, &endings);
+    let found = crate::terminal::alias(program).or_else(|| on_path(program, &path, &endings));
     let system =
         std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
     let start = start(program, found, args, &system.join("System32"));

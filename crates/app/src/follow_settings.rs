@@ -57,6 +57,9 @@ pub(crate) fn follow_drive_removals(cx: &mut App, services: &Services) {
                 platform::DriveEvent::Renamed { from, to } => {
                     cx.update(|cx| workspace::follow_rename_everywhere(&from, &to, cx));
                 }
+                platform::DriveEvent::FolderGone(folder) => {
+                    cx.update(|cx| workspace::folder_gone_everywhere(folder, cx));
+                }
             }
         }
     })
@@ -527,6 +530,8 @@ fn apply_language(locale: &str, cx: &mut App) {
     if *rust_i18n::locale() != *locale {
         rust_i18n::set_locale(locale);
         arke_core::format::language_changed();
+        // Desktop, Downloads and the like get their names as they are read.
+        workspace::reload_places_everywhere(cx);
         changed = true;
     }
     if changed {

@@ -220,6 +220,16 @@ impl Overlays {
     }
 }
 
+/// The attributes the item at `path` has now, to ask about it with; those it was listed with
+/// (`listed`) where they can't be read. `None` when it is online-only: some programs read a file
+/// to tell its mark, which would download it (#2836). They are read from its folder, which opens
+/// nothing of the item.
+pub fn attributes_now(path: &Path, listed: u32) -> Option<u32> {
+    let now = crate::windows::fast_copy::entry_of(&arke_core::path::verbatim(path))
+        .map_or(listed, |(_, attributes)| attributes);
+    (!arke_core::entry::is_online_only(now)).then_some(now)
+}
+
 /// The part of `whole` that isn't empty, in a square `px` wide.
 fn corner(whole: &Thumbnail, px: u32) -> Option<Thumbnail> {
     let width = whole.width as usize;

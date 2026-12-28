@@ -13,7 +13,6 @@ use gpui::{
     AnyElement, Bounds, ClickEvent, Context, DragMoveEvent, ExternalPaths, MouseButton,
     MouseDownEvent, Pixels, SharedString, Window, div, prelude::*, px, svg,
 };
-use rust_i18n::t;
 
 use super::pin_drag::start_pin_drag;
 use super::tree::row_look;
@@ -25,7 +24,7 @@ use crate::explorer::{DraggedFiles, TakesDrops as _};
 use crate::settings::PinSlot;
 use crate::theme;
 use crate::workspace::pindrop::{self, PinArea, PinDrops as _};
-use crate::workspace::sidebar_keys::{Movable, NavRow};
+use crate::workspace::sidebar_keys::{Movable, NavRow, Part};
 use crate::workspace::{DraggedTab, Workspace};
 
 /// Where the places' top edge goes so it doesn't cut a row of favorite tiles in half, all in the
@@ -140,9 +139,11 @@ impl Sidebar {
         if !self.snap_tiles.replace(false) {
             return;
         }
-        // The tiles and This PC in different lists (one moved below the tabs): nothing to line up.
-        let (tiles_below, this_pc_below) = self.placed_below.get();
-        if tiles_below != this_pc_below {
+        // The tiles and that row in different lists (one moved below the tabs): nothing to line up.
+        let Some((part, here)) = self.here_row.get() else {
+            return;
+        };
+        if self.tiles_below.get() != (part == Part::Below) {
             return;
         }
         let scroll = self.tiles_scroll();
@@ -150,9 +151,7 @@ impl Sidebar {
         // `scrolling`.
         let (Some(tiles), Some(here)) = (
             scroll.bounds_for_item(self.tiles_item.get()),
-            self.here_row
-                .get()
-                .and_then(|ix| scroll.bounds_for_item(ix)),
+            scroll.bounds_for_item(here),
         ) else {
             return;
         };
@@ -273,17 +272,8 @@ impl Sidebar {
             .cursor_pointer()
             .text_size(theme::fs_12())
             .relative()
-            // One faint frame, like a group's, in every state: what the state changes is the fill.
-            // A layer, so it takes no room, inside the tile: outside, the scrolling sidebar's edge
-            // cuts it off (#220).
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded(theme::r_8())
-                    .border_1()
-                    .border_color(theme::line()),
-            )
+            // No frame, and no fill at rest: a frame says "a group" (`groups.rs`). Only the current
+            // place and the one under the pointer are filled.
             .when(here, |d| {
                 // The current place is marked as in the list and the tree, by the tile once its
                 // highlight has travelled here (#605).
@@ -293,8 +283,7 @@ impl Sidebar {
                     .text_color(theme::text())
             })
             .when(!here, |d| {
-                d.bg(theme::tray())
-                    .text_color(theme::text_muted())
+                d.text_color(theme::text_muted())
                     .hover(|s| s.bg(theme::wash_strong()).text_color(theme::text()))
             })
             .child(

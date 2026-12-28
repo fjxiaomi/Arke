@@ -31,6 +31,10 @@ pub struct Entry {
     /// Unix `st_mode`, file type bits included, so a file whose permissions are all off still has
     /// one; 0 where there is none (Windows, search results, archives).
     pub mode: u32,
+    /// The listing says less is stored for the file than its size, which its attributes may not
+    /// tell: Windows hides that it compressed one itself (`compact /exe`). False where the
+    /// listing doesn't say.
+    pub packed: bool,
     /// Windows' sort key for the name, made when first needed ([`Self::collation`]). Whatever
     /// builds an entry under another name starts this afresh.
     pub(crate) collation: OnceLock<Arc<[u8]>>,
@@ -91,6 +95,9 @@ const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
 const FILE_ATTRIBUTE_PINNED: u32 = 0x8_0000;
 /// Cloud file set to "Free up space" (kept online-only).
 const FILE_ATTRIBUTE_UNPINNED: u32 = 0x10_0000;
+/// The attributes of an item whose content isn't here, any of them.
+const ONLINE_ONLY: u32 =
+    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_OFFLINE;
 /// Has a reparse point. Cloud Files placeholders are reparse points with a cloud tag, so a plain
 /// file without one inside a sync root hasn't been taken over by the sync client yet.
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -106,6 +113,13 @@ pub enum CloudSync {
     /// A folder holding something online-only. Once opened it is a folder like any other by its
     /// attributes, whatever is in it.
     OnlineOnly,
+    /// Left out of the sync on purpose: it is on this PC only.
+    Excluded,
+}
+
+/// Whether an item with these `attributes` is online-only: see [`Entry::is_cloud_placeholder`].
+pub const fn is_online_only(attributes: u32) -> bool {
+    attributes & ONLINE_ONLY != 0
 }
 
 /// Cloud state of one item, as shown after its name.
@@ -123,21 +137,14 @@ pub enum CloudStatus {
     NotSynced,
 }
 
-/// Sync states for one folder's items from attributes alone, before any per-item reads: plain
-/// files (no reparse point) count as not synced. Only meaningful inside a Cloud Files sync root,
-/// and only when the folder holds at least one placeholder; a folder without any is either fully
-/// outside the client's control or a provider without placeholders, and flagging every item there
-/// would be noise. System files (`desktop.ini`) are left alone.
-pub fn unsynced_by_attributes(entries: &[Entry]) -> Vec<Arc<str>> {
-    let placeholder = |e: &Entry| e.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-    if !entries.iter().any(placeholder) {
-        return Vec::new();
-    }
+/// Whether a folder holding `entries` has plain items worth calling not synced
+/// ([`Entry::is_plain_item`]): only one with at least one placeholder. A folder without any is
+/// either fully outside the client's control or a provider without placeholders, and flagging
+/// every item there would be noise. Only meaningful inside a Cloud Files sync root.
+pub fn holds_placeholders(entries: &[Entry]) -> bool {
     entries
         .iter()
-        .filter(|e| !placeholder(e) && !e.is_system() && !matches!(e.kind, EntryKind::Link { .. }))
-        .map(|e| Arc::clone(&e.name))
-        .collect()
+        .any(|e| e.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
 }
 
 impl Entry {
@@ -161,6 +168,7 @@ impl Entry {
             changed: None,
             attributes,
             mode: 0,
+            packed: false,
             collation: OnceLock::new(),
             shown: None,
         }
@@ -202,6 +210,7 @@ impl Entry {
         Self {
             created: self.created,
             changed: self.changed,
+            packed: self.packed,
             ..Self::new(name, self.kind, self.size, self.modified, self.attributes)
         }
     }
@@ -330,11 +339,7 @@ impl Entry {
     /// **reading it triggers a download**. Thumbnails, system icons and previews must not
     /// touch it; only attributes from the listing are safe.
     pub const fn is_cloud_placeholder(&self) -> bool {
-        self.attributes
-            & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
-                | FILE_ATTRIBUTE_RECALL_ON_OPEN
-                | FILE_ATTRIBUTE_OFFLINE)
-            != 0
+        is_online_only(self.attributes)
     }
 
     /// This entry as it will be once its cloud content is downloaded: the attributes that say it
@@ -343,27 +348,28 @@ impl Entry {
     #[must_use]
     pub fn as_downloaded(&self) -> Self {
         let mut local = self.clone();
-        local.attributes &= !(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
-            | FILE_ATTRIBUTE_RECALL_ON_OPEN
-            | FILE_ATTRIBUTE_OFFLINE);
+        local.attributes &= !ONLINE_ONLY;
         local
     }
 
     /// Cloud file pinned with "Always keep on this device" (attributes only).
     pub const fn is_cloud_pinned(&self) -> bool {
-        self.attributes & FILE_ATTRIBUTE_PINNED != 0
+        self.attributes & FILE_ATTRIBUTE_PINNED != 0 && !self.is_cloud_excluded()
+    }
+
+    /// Left out of the sync by its attributes: Windows marks an item so (`CF_PIN_STATE_EXCLUDED`)
+    /// with both the pinned and the unpinned one, whether the sync client made it a placeholder
+    /// or not (measured, #2834).
+    pub const fn is_cloud_excluded(&self) -> bool {
+        const BOTH: u32 = FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED;
+        self.attributes & BOTH == BOTH
     }
 
     /// The attribute bits the cloud state shown after the name comes from: online-only (recall
     /// and offline bits), pinned and unpinned. Two entries of one item that differ here draw a
     /// different mark.
     pub const fn cloud_attributes(&self) -> u32 {
-        self.attributes
-            & (FILE_ATTRIBUTE_OFFLINE
-                | FILE_ATTRIBUTE_RECALL_ON_OPEN
-                | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
-                | FILE_ATTRIBUTE_PINNED
-                | FILE_ATTRIBUTE_UNPINNED)
+        self.attributes & (ONLINE_ONLY | FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED)
     }
 
     /// Whether this item might have a sync state worth reading per item: a local Cloud Files
@@ -375,9 +381,20 @@ impl Entry {
             && !self.is_system()
     }
 
+    /// Whether its attributes say it is no Cloud Files placeholder: the sync client hasn't taken
+    /// it over, so inside a sync root it counts as not synced (see [`holds_placeholders`]). System
+    /// files (`desktop.ini`) are left alone.
+    pub const fn is_plain_item(&self) -> bool {
+        self.attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && !self.is_system()
+            && !matches!(self.kind, EntryKind::Link { .. })
+    }
+
     /// Cloud state shown after the name. `in_cloud`: the folder is inside a sync root; `sync`:
     /// what the sync client reported for this item, if anything. Online-only wins over everything
-    /// (opening it would download); outside sync roots only online-only placeholders are marked.
+    /// (opening it would download); outside sync roots only online-only placeholders are marked,
+    /// and inside them nothing is that is left out of the sync: a check would say it is backed up
+    /// (#2834).
     pub const fn cloud_status(
         &self,
         in_cloud: bool,
@@ -391,6 +408,8 @@ impl Entry {
         }
         Some(match sync {
             Some(CloudSync::Syncing) => CloudStatus::Syncing,
+            Some(CloudSync::Excluded) => return None,
+            _ if self.is_cloud_excluded() => return None,
             Some(CloudSync::NotSynced) => CloudStatus::NotSynced,
             Some(CloudSync::OnlineOnly) => CloudStatus::OnlineOnly,
             None if self.is_cloud_pinned() => CloudStatus::Pinned,
@@ -797,6 +816,31 @@ mod tests {
         );
     }
 
+    /// #2834: what is left out of the sync has no mark, as its attributes say it (the ones
+    /// measured, on a placeholder and on a plain folder) or as the sync client does.
+    #[test]
+    fn nothing_left_out_of_the_sync_is_marked() {
+        let folder = |attrs| Entry::new("node_modules", EntryKind::Dir, 0, None, attrs);
+        for attrs in [0x0018_0410, 0x0018_0010] {
+            let excluded = folder(attrs);
+            assert!(!excluded.is_cloud_pinned());
+            assert_eq!(excluded.cloud_status(true, None), None);
+            assert_eq!(
+                excluded.cloud_status(true, Some(CloudSync::NotSynced)),
+                None
+            );
+            assert_eq!(
+                excluded.cloud_status(true, Some(CloudSync::Syncing)),
+                Some(CloudStatus::Syncing)
+            );
+        }
+        for attrs in [0x410, 0x0008_0410] {
+            let said = folder(attrs).cloud_status(true, Some(CloudSync::Excluded));
+            assert_eq!(said, None);
+        }
+        assert!(folder(0x0008_0410).is_cloud_pinned());
+    }
+
     /// Only the bits the mark comes from: pinning an item changes them, writing to it doesn't.
     #[test]
     fn cloud_attributes_are_the_bits_the_mark_comes_from() {
@@ -831,10 +875,11 @@ mod tests {
         let synced = entry("synced.txt", FILE_ATTRIBUTE_REPARSE_POINT);
         let fresh = entry("fresh.txt", 0);
         let ini = entry("desktop.ini", FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
-        let names = unsynced_by_attributes(&[synced.clone(), fresh.clone(), ini.clone()]);
-        assert_eq!(names, vec![Arc::<str>::from("fresh.txt")]);
+        assert!(fresh.is_plain_item());
+        assert!(!synced.is_plain_item());
+        assert!(!ini.is_plain_item(), "system files are left alone");
+        assert!(holds_placeholders(&[fresh.clone(), synced]));
         // No placeholder at all: nothing is flagged.
-        assert!(unsynced_by_attributes(&[fresh, ini]).is_empty());
-        assert!(unsynced_by_attributes(&[synced]).is_empty());
+        assert!(!holds_placeholders(&[fresh, ini]));
     }
 }

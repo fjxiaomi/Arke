@@ -44,7 +44,7 @@ The optional "Open folders in Arke" setting makes Arke the folder handler for yo
 Arke instead of File Explorer, and its `opennewwindow` verb, so File Explorer's "Open in new window"
 opens a new Arke window. For the places Win+E opens (Quick access, Home and This PC) that verb is
 set to Windows' own value under their `CLSID`, so Win+E stays as it was. Whatever Arke can't show, such as Control Panel, is handed straight to
-File Explorer. Only with "Win+E and the File Explorer icon open Arke too", the Win+E handler as well.
+File Explorer. Only with "Win+E opens Arke too", the Win+E handler as well.
 
 **For programs running as administrator**, such as Task Manager's "Open file location": they don't
 read per-user registrations, so turning the setting on also asks once for administrator approval to

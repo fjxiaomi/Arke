@@ -44,7 +44,7 @@ fi
 refs='<!-- issues: [0-9, ]+ -->|\(#[0-9]+(,? #[0-9]+)*\)'
 numbers="$( { grep -oE "$refs" <<<"$body" | grep -oE '[0-9]+' || true; } | sort -nu)"
 if [ -z "$numbers" ]; then
-  echo "no issues in the notes of $TAG"
+  echo "::warning::no issues in the notes of $TAG, nobody was told"
   exit 0
 fi
 

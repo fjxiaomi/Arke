@@ -3956,6 +3956,13 @@ impl Window {
         self.platform_window.last_key_down_repeated()
     }
 
+    /// Arke: whether the text being handed over (`InputHandler::replace_text_in_range`) was made by
+    /// letting go of Alt after keys of the number pad (Alt+0233 on Windows). A program that sends
+    /// Alt+Left as the pad's key makes such a character too, without anyone typing one.
+    pub fn text_is_alt_code(&self) -> bool {
+        self.platform_window.text_is_alt_code()
+    }
+
     /// The current state of the keyboard's capslock
     pub fn capslock(&self) -> Capslock {
         self.capslock

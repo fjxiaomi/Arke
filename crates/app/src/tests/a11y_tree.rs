@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use super::kit::press;
 use super::*;
 
 /// Roles a screen reader user moves to and acts on: each needs a name.
@@ -924,20 +925,6 @@ fn settings_now(cx: &mut VisualTestContext) -> crate::settings::Settings {
     })
 }
 
-/// Presses and releases `key`, as a person does: GPUI presses the focused control on the release
-/// of Space or Enter, which `simulate_keystrokes` doesn't send.
-fn press(cx: &mut VisualTestContext, key: &'static str) {
-    cx.simulate_keystrokes(key);
-    let keystroke = gpui::Keystroke::parse(key).unwrap();
-    cx.update(|window, cx| {
-        window.dispatch_event(
-            gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
-            cx,
-        );
-    });
-    cx.run_until_parked();
-}
-
 /// Opens Settings on the category `down` steps below the first, with the focus on the categories.
 fn settings_at(cx: &mut VisualTestContext, down: usize) {
     cx.dispatch_action(crate::workspace::OpenSettings);
@@ -1437,6 +1424,27 @@ fn the_settings_search_is_named(cx: &mut TestAppContext) {
     );
 }
 
+/// Another language chosen in Settings: the boxes already there say what they are for in it, like
+/// the rest of the page.
+#[gpui::test]
+fn the_settings_search_follows_the_language(cx: &mut TestAppContext) {
+    let (_ws, cx) = window(cx);
+    cx.dispatch_action(crate::workspace::OpenSettings);
+    cx.run_until_parked();
+    let language = crate::settings::Language::of("ja").expect("Arke speaks it");
+    cx.update(|_, cx| {
+        crate::settings::SettingsStore::global(cx)
+            .update(cx, |s, cx| s.update(|st| st.language = language, cx));
+    });
+    cx.run_until_parked();
+    let page = tree(cx);
+    let find = t!("settings.find_setting", locale = "ja");
+    assert!(
+        nodes(&page).any(|n| role(n) == "TextInput" && label(n) == find),
+        "the box is named in the new language"
+    );
+}
+
 /// Home's cards are links named like the places they open (#322), and the card under the
 /// keyboard's ring is what a screen reader reads as focused as the arrow keys move it.
 #[gpui::test]
@@ -1626,9 +1634,11 @@ fn whats_new_versions_open_from_the_keyboard(cx: &mut TestAppContext) {
     });
     let t = tree(cx);
     let title = format!(" · {}", t!("whats_new.title"));
+    // One from before 0.15, whose notes are a single list: later ones are by area.
     let folded = nodes(&t)
         .find(|n| {
             role(n) == "Button"
+                && label(n).starts_with("0.14.2")
                 && label(n).contains(&title)
                 && n["aria"]["expanded"] == Value::Bool(false)
         })
@@ -1867,6 +1877,76 @@ fn every_settings_page_is_text_a_reader_reaches(cx: &mut TestAppContext) {
         .find(|n| texts.contains(&label(n)))
         .expect("the empty path box says what goes in it");
     assert!(!label(path).is_empty());
+}
+
+/// What the cards of About and updates hold is text a reader reaches as well: each setting of the
+/// updates as one with the line under it, the lines about the report, and the report (#2190).
+#[gpui::test]
+fn the_about_cards_are_text_a_reader_reaches(cx: &mut TestAppContext) {
+    let (_ws, cx) = window(cx);
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(6000.)));
+    cx.dispatch_action(crate::workspace::OpenSettings);
+    settings_category(cx, &t!("settings.about"));
+    let report = "- Arke: 1\n- a line of the log";
+    cx.update(|_, cx| Workspace::set_report_text_for_test(report.to_owned(), cx));
+    expand_card(cx, &t!("update.title"));
+    expand_card(cx, &t!("report.title"));
+    let t = tree(cx);
+    let texts = texts(&t);
+    for (title, desc) in [
+        ("update.channel", "update.channel_desc"),
+        ("report.title", "report.desc"),
+    ] {
+        let whole = format!("{}\n{}", t!(title), t!(desc));
+        assert!(texts.contains(&&*whole), "{whole:?} isn't in {texts:?}");
+    }
+    let auto = t!("update.auto");
+    assert!(texts.iter().any(|x| x.lines().next() == Some(&*auto)));
+    assert!(texts.contains(&&*t!("report.what")), "{texts:?}");
+    assert!(texts.contains(&report), "{texts:?}");
+}
+
+/// The switches of the View options flyout and the key beside one are text a reader reaches, like
+/// a settings row's (#2507).
+#[gpui::test]
+fn the_view_options_are_text_a_reader_reaches(cx: &mut TestAppContext) {
+    let (_ws, cx) = window(cx);
+    click_drawn(cx, "view-options");
+    let t = tree(cx);
+    let texts = texts(&t);
+    let switches: Vec<&str> = nodes(&t)
+        .filter(|n| role(n) == "Switch")
+        .map(label)
+        .collect();
+    assert!(!switches.is_empty(), "the flyout is open");
+    for switch in switches {
+        assert!(
+            texts.iter().any(|x| x.lines().next() == Some(switch)),
+            "{switch} isn't in {texts:?}"
+        );
+    }
+    let key = cx
+        .update(|_, cx| crate::commands::key_now("toggle_hidden", cx))
+        .expect("it has a key");
+    assert!(texts.contains(&key.as_str()), "{key} isn't in {texts:?}");
+}
+
+/// The keys under the search panel's scopes, and what the chosen one does, are text a reader
+/// reaches (#2507).
+#[gpui::test]
+fn the_search_panel_is_text_a_reader_reaches(cx: &mut TestAppContext) {
+    let (_ws, cx) = window(cx);
+    cx.dispatch_action(FocusFilter);
+    cx.simulate_keystrokes("alt-down");
+    let t = tree(cx);
+    let texts = texts(&t);
+    for id in ["focus_filter", "focus_search", "focus_computer_search"] {
+        let key = cx
+            .update(|_, cx| crate::commands::key_now(id, cx))
+            .expect("it has a key");
+        assert!(texts.contains(&key.as_str()), "{key} isn't in {texts:?}");
+    }
+    assert!(texts.contains(&&*t!("scope.here_hint")), "{texts:?}");
 }
 
 /// From the pane row, the keyboard goes to `name` (Right from the first button).

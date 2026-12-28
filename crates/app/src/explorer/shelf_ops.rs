@@ -15,7 +15,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{Context, Window};
-use rust_i18n::t;
 
 use super::search_select::Fresh;
 use super::tagging::Listed;
@@ -144,7 +143,7 @@ impl Explorer {
         if is_move {
             ShelfStore::global(cx).update(cx, |s, _| s.note_moving(&paths));
         }
-        self.run_transfer(paths, dest, is_move, cx);
+        self.run_told_transfer(paths, dest, is_move, cx);
     }
 
     /// Items dragged onto the Shelf row.

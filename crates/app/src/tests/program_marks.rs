@@ -163,6 +163,67 @@ fn marks_are_asked_for_again_when_a_program_says_so(cx: &mut TestAppContext) {
     draws_marks(cx, BY, &[("plain.txt", "Cipher")]);
 }
 
+/// #2836: some programs read a file to tell its mark, which downloads one that is online-only. None
+/// is asked about, by any of the attributes that say so, nor when it became so while it waited its
+/// turn; back on this PC it has its mark again.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn online_only_items_are_not_asked_about(cx: &mut TestAppContext) {
+    const OFFLINE: u32 = 0x1000;
+    const RECALL_ON_OPEN: u32 = 0x4_0000;
+    const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+    let dir = Path::new(DIR);
+    let file = |name: &str, attributes| Entry::new(name, EntryKind::File, 1, None, attributes);
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        DIR,
+        vec![
+            file("locked first.txt", 0),
+            file("locked later.txt", 0),
+            file("locked offline.txt", OFFLINE),
+            file("locked on data.txt", RECALL_ON_DATA_ACCESS),
+            file("locked on open.txt", RECALL_ON_OPEN),
+        ],
+    );
+    let shell = Arc::new(program("Cipher", false, Some("locked")));
+    let (answer, gate) = flume::unbounded();
+    *shell.mark_gate.lock() = Some(gate);
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), DIR);
+    wait_until(cx, &view, "load", loaded(DIR));
+    let asked = || {
+        let questions = shell.mark_questions.lock().clone();
+        let names = questions.into_iter().flat_map(|(_, names)| names);
+        names.map(|name| name.to_string()).collect::<Vec<_>>()
+    };
+    wait_shell_in(cx, "the first question", || !asked().is_empty());
+    assert_eq!(asked(), ["locked first.txt"]);
+    // It waits its turn while the first one is asked about.
+    let turned = |cx: &mut VisualTestContext, name: &'static str, attributes: u32| {
+        fs.add_entry(dir, file(name, attributes));
+        fs.emit_changed(dir, &[name]);
+        wait_until(cx, &view, "the listing", move |v| {
+            let view = v.view().expect("listed");
+            let entry = view.iter().find(|e| &*e.name == name);
+            entry.is_some_and(|e| e.attributes == attributes)
+        });
+    };
+    turned(cx, "locked later.txt", OFFLINE);
+    drop(answer);
+    draws_marks(cx, BY, &[("locked first.txt", "Cipher")]);
+    assert!(asked().iter().all(|name| name == "locked first.txt"));
+    turned(cx, "locked later.txt", 0);
+    let both = [
+        ("locked first.txt", "Cipher"),
+        ("locked later.txt", "Cipher"),
+    ];
+    draws_marks(cx, BY, &both);
+    // The mark of one that goes online-only goes too.
+    turned(cx, "locked first.txt", RECALL_ON_DATA_ACCESS);
+    draws_marks(cx, BY, &[("locked later.txt", "Cipher")]);
+    let names = ["locked first.txt", "locked later.txt"];
+    assert!(asked().iter().all(|name| names.contains(&name.as_str())));
+}
+
 /// While a slow program answers, the list is scrolled from one end to the other: it isn't asked
 /// about what went past, and only about as many items at once as it has shown to manage.
 #[gpui::test]

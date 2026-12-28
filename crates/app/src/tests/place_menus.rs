@@ -11,10 +11,10 @@ use std::sync::Arc;
 
 use gpui::{Modifiers, MouseButton};
 
+use super::kit::{change, refresh};
 use super::*;
 use crate::explorer::ContextMenuForTest;
 use crate::home::RecentFile;
-use crate::settings::SettingsStore;
 use crate::shell::{Place, PlaceKind, ShellMenuEntry};
 
 /// A command of another program in the Windows menu every [`FakeShell`] item has.
@@ -53,18 +53,6 @@ const ON_HOME: [(&str, Spot); 3] = [
 
 /// A place Arke has no Windows menu for.
 const SHARE: (&str, Spot) = ("a network share", Spot::Drawn("sidebar docs (nas)"));
-
-fn change(cx: &mut VisualTestContext, f: impl FnOnce(&mut crate::settings::Settings) + 'static) {
-    cx.update(|_, cx| SettingsStore::global(cx).update(cx, |s, cx| s.update(f, cx)));
-    cx.run_until_parked();
-}
-
-fn refresh(cx: &mut VisualTestContext) {
-    for _ in 0..3 {
-        cx.update(|window, _| window.refresh());
-        cx.run_until_parked();
-    }
-}
 
 fn settle(
     cx: &mut VisualTestContext,
@@ -220,14 +208,14 @@ const OFF: [&str; 6] = [
     "properties",
 ];
 
-/// Their rows, as one menu or another words them.
-fn turned_off() -> [String; 8] {
+/// Their rows, as one menu or another words them. Not "Remove from favorites", which a favorite
+/// keeps (#2785).
+fn turned_off() -> [String; 7] {
     [
         "sidebar.open_in_new_tab",
         "menu.open_in_new_tab",
         "menu.open_new_window",
         "sidebar.add_favorite",
-        "sidebar.remove_favorite",
         "menu.open_terminal",
         "menu.copy_path",
         "menu.properties",

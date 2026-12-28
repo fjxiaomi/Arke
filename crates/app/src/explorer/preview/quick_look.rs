@@ -17,13 +17,10 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, SharedString, Window, anchored,
     canvas, deferred, div, img, point, prelude::*, px,
 };
-use rust_i18n::t;
 
 use super::super::AppEvent;
 use super::load::{gzip_summary, shows_pixel_size};
-use super::pane::{
-    PANE_IMAGE_RATIO, PreviewEvent, PreviewPane, archive_summary, media_placeholder, preview_icon,
-};
+use super::pane::{PreviewEvent, PreviewPane, archive_summary, media_placeholder, preview_icon};
 use super::zoom::{
     DOC_ZOOM_NORMAL, actual_size, fit_rect, pinch_notches, shown_rect, visible_part, wheel_notches,
 };
@@ -115,18 +112,7 @@ impl PreviewPane {
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(self.quick_look_header(preview, cx))
             .child(self.quick_look_middle(preview, window, cx))
-            .child(self.quick_look_footer(preview, size.width, cx))
-            // The edges are dragged to size the card (not while it fades out).
-            .when(leaving.is_none(), |d| {
-                [
-                    LookEdge::Left,
-                    LookEdge::Right,
-                    LookEdge::Top,
-                    LookEdge::Bottom,
-                ]
-                .into_iter()
-                .fold(d, |d, edge| d.child(self.look_handle(edge, cx)))
-            });
+            .child(self.quick_look_footer(preview, size.width, cx));
         if let Some(id) = leaving {
             // Dismissed: veil and card fade out together. The veil lets clicks through to the list
             // at once; only the card is covered.
@@ -148,6 +134,17 @@ impl PreviewPane {
                 .into_any_element(),
             );
         }
+        // The edges are dragged to size the card, by strips around it: the card clips what is in
+        // it, and its scrollbar runs up to the edge.
+        let card = div().relative().child(card).children(
+            [
+                LookEdge::Left,
+                LookEdge::Right,
+                LookEdge::Top,
+                LookEdge::Bottom,
+            ]
+            .map(|edge| self.look_handle(edge, cx)),
+        );
         // Where the card sits, in the middle of the window.
         let card_at = Bounds::new(
             point(
@@ -176,8 +173,8 @@ impl PreviewPane {
                 this.previewer.look_card_press = card_at.contains(&e.position);
             }))
             .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
-                // A press on the card that let go on the veil (a drag selecting the card's text,
-                // or one of its edges) is no click on the veil.
+                // A press on the card that let go on the veil (a drag selecting the card's text)
+                // is no click on the veil; one on the strips around it never gets here.
                 let on_card = std::mem::take(&mut this.previewer.look_card_press);
                 if on_card && matches!(e, ClickEvent::Mouse(_)) {
                     return;
@@ -749,10 +746,10 @@ impl PreviewPane {
         });
     }
 
-    /// A strip along one edge of the card: drag it to size the card (it stays centered, so the
-    /// edge follows the pointer by half the size change); a double click puts that side back to
-    /// automatic. The size is kept app-wide.
-    fn look_handle(&self, edge: LookEdge, cx: &mut Context<Self>) -> impl IntoElement {
+    /// A strip just outside one edge of the card, clear of the scrollbars at its edges (#2693):
+    /// drag it to size the card (it stays centered, so the edge follows the pointer by half the
+    /// size change); a double click puts that side back to automatic. The size is kept app-wide.
+    fn look_handle(&self, edge: LookEdge, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let grip = theme::scaled_px(6.);
         let (id, cursor) = match edge {
             LookEdge::Left => ("ql-resize-left", gpui::CursorStyle::ResizeColumn),
@@ -761,16 +758,17 @@ impl PreviewPane {
             LookEdge::Bottom => ("ql-resize-bottom", gpui::CursorStyle::ResizeRow),
         };
         let hit = div().absolute().map(|d| match edge {
-            LookEdge::Left => d.top_0().bottom_0().left_0().w(grip),
-            LookEdge::Right => d.top_0().bottom_0().right_0().w(grip),
-            LookEdge::Top => d.left_0().right_0().top_0().h(grip),
-            LookEdge::Bottom => d.left_0().right_0().bottom_0().h(grip),
+            LookEdge::Left => d.top_0().bottom_0().left(-grip).w(grip),
+            LookEdge::Right => d.top_0().bottom_0().right(-grip).w(grip),
+            LookEdge::Top => d.left_0().right_0().top(-grip).h(grip),
+            LookEdge::Bottom => d.left_0().right_0().bottom(-grip).h(grip),
         });
+        // Drawn on the card's own edge, beside the strip.
         let line = div().absolute().map(|d| match edge {
-            LookEdge::Left => d.top_0().bottom_0().left_0().w(px(2.)),
-            LookEdge::Right => d.top_0().bottom_0().right_0().w(px(2.)),
-            LookEdge::Top => d.left_0().right_0().top_0().h(px(2.)),
-            LookEdge::Bottom => d.left_0().right_0().bottom_0().h(px(2.)),
+            LookEdge::Left => d.top_0().bottom_0().left(grip).w(px(2.)),
+            LookEdge::Right => d.top_0().bottom_0().right(grip).w(px(2.)),
+            LookEdge::Top => d.left_0().right_0().top(grip).h(px(2.)),
+            LookEdge::Bottom => d.left_0().right_0().bottom(grip).h(px(2.)),
         });
         Splitter::new(id, cursor)
             .dragging(
@@ -864,7 +862,8 @@ impl PreviewPane {
                         return;
                     }
                     let line = crate::theme::scaled_px(20.);
-                    let delta = e.delta.pixel_delta(line);
+                    // Set to a screen at a time, a notch is one all the same (three lines here).
+                    let delta = e.delta.pixel_delta_by_page(line, line * 3.);
                     let scale = window.scale_factor();
                     let used = this.update(cx, |this, cx| {
                         if !this.props.look_open {
@@ -952,30 +951,9 @@ impl PreviewPane {
                     (!wrap).then_some(&self.previewer.look_hscrollbar),
                 );
             }
-            PreviewBody::Markdown(text, images) => {
-                let page = div()
-                    .id("preview-markdown")
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.previewer.look_scroll)
-                    .p(theme::s_24())
-                    .child(
-                        div()
-                            .w_full()
-                            // Zoomed text keeps as many words per line, up to the stage's width.
-                            .max_w(theme::read_w() * zoom)
-                            .px(theme::s_32())
-                            .py(theme::s_24())
-                            .map(theme::preview_sheet)
-                            .rounded(theme::r_12())
-                            .child(super::super::markdown_view::markdown_at(
-                                text, images, true, zoom, select,
-                            )),
-                    )
-                    .into_any_element();
+            PreviewBody::Markdown(view) => {
+                let scroll = &self.previewer.look_scroll;
+                let page = super::markdown_view::markdown(view, Some(zoom), scroll, select);
                 return Self::with_preview_scrollbar(
                     self.selectable(page, true, cx),
                     &self.previewer.look_scroll,
@@ -1090,7 +1068,7 @@ impl PreviewPane {
                             Rc::clone(&self.previewer.look_scrollbar),
                             Rc::clone(&self.previewer.look_hscrollbar),
                         ),
-                        PANE_IMAGE_RATIO,
+                        (self.look_area(), window.scale_factor()),
                         select,
                     ),
                 };
@@ -1213,7 +1191,8 @@ impl PreviewPane {
             // make one zoom step.
             .on_scroll(cx.listener(|this, e: &ScrollEvent, window, cx| {
                 let line = crate::theme::scaled_px(20.);
-                let notches = wheel_notches(e.delta.pixel_delta(line).y, line);
+                let delta = e.delta.pixel_delta_by_page(line, line * 3.);
+                let notches = wheel_notches(delta.y, line);
                 this.wheel_zoom(e.position, notches, window.scale_factor(), cx);
                 cx.stop_propagation();
             }));

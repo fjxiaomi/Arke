@@ -22,7 +22,6 @@ use gpui::{
     AnyElement, Bounds, ClickEvent, Context, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels,
     Point, SharedString, Window, div, img, prelude::*, px,
 };
-use rust_i18n::t;
 
 use super::super::details::DateTexts;
 use super::super::sizes::Total;
@@ -30,7 +29,7 @@ use super::super::{AppEvent, Services, entry_icon, kind_icon, typed_icon};
 use super::load::{PdfCache, gzip_summary, shows_pixel_size};
 use super::quick_look::media_loading;
 use super::select::TextSelect;
-use super::zoom::{DOC_ZOOM_NORMAL, Zoom, fit_rect};
+use super::zoom::{DOC_ZOOM_NORMAL, Zoom, actual_size, fit_rect, shown_rect};
 use super::{LOADING_GRACE, PdfPage, Preview, PreviewBody, SKELETON_PULSE};
 use crate::a11y::A11yExt as _;
 use crate::scrollbar::ScrollbarDrag;
@@ -457,15 +456,15 @@ pub(super) fn frame_cap_h(
     cap.max(pane_frame_min_h())
 }
 /// The frame height for a picture of `content` pixels (`None`: not a picture): `frame_h`, or less
-/// when the picture fitted to `frame_w` is shorter, but never below the smallest frame.
+/// when the picture drawn `drawn_w` wide is shorter, but never below the smallest frame.
 pub(super) fn hugged_frame_h(
     frame_h: gpui::Pixels,
-    frame_w: gpui::Pixels,
+    drawn_w: gpui::Pixels,
     content: Option<(u32, u32)>,
 ) -> gpui::Pixels {
     match content {
         Some((w, h)) if w > 0 && h > 0 => {
-            let fitted = frame_w * (h as f32 / w as f32);
+            let fitted = drawn_w * (h as f32 / w as f32);
             frame_h.min(fitted).max(pane_frame_min_h().min(frame_h))
         }
         _ => frame_h,
@@ -1081,25 +1080,22 @@ impl PreviewPane {
         )
     }
 
-    /// `frame_ratio`: width over height of the frame the body is drawn in. Text is selectable on
-    /// `select`'s surface.
+    /// `frame`: the size of the frame the body is drawn in, and the window's scale factor. Text is
+    /// selectable on `select`'s surface.
     pub(super) fn preview_body(
         preview: &Preview,
         scroll: &gpui::ScrollHandle,
         bars: super::office::SheetBars,
-        frame_ratio: f32,
+        (frame, scale): (gpui::Size<Pixels>, f32),
         select: &TextSelect,
     ) -> AnyElement {
         match &preview.body {
-            // Give the element the frame's aspect ratio; otherwise GPUI sizes by the image's own
-            // ratio and portrait photos overflow (and a frame hugging a wide picture would cut
-            // it off).
-            PreviewBody::Image { image, .. } => img(Arc::clone(image))
-                .size_full()
-                .aspect_ratio(frame_ratio)
-                .object_fit(ObjectFit::Contain)
-                .rounded(theme::r_8())
-                .into_any_element(),
+            PreviewBody::Image {
+                image,
+                width,
+                height,
+                ..
+            } => picture_body(image, (*width, *height), frame, scale),
             PreviewBody::Pdf(view) => img(Arc::clone(&view.render.image))
                 .size_full()
                 .object_fit(ObjectFit::Contain)
@@ -1121,17 +1117,9 @@ impl PreviewPane {
                 .child(preview_icon(preview, crate::theme::scaled_px(64.)))
                 .child(div().text_center().child(gzip_summary(inner)))
                 .into_any_element(),
-            PreviewBody::Markdown(text, images) => div()
-                .id("preview-markdown")
-                .size_full()
-                .overflow_y_scroll()
-                .track_scroll(scroll)
-                .p(theme::s_12())
-                .map(theme::preview_sheet)
-                .child(super::super::markdown_view::markdown(
-                    text, images, false, select,
-                ))
-                .into_any_element(),
+            PreviewBody::Markdown(view) => {
+                super::markdown_view::markdown(view, None, scroll, select)
+            }
             PreviewBody::Folder { entries, total } => {
                 Self::folder_list(&preview.path, entries, *total, scroll, None)
             }
@@ -1689,10 +1677,16 @@ impl PreviewPane {
         let cap = frame_cap_h(auto_h, self.props.screen.0.height, info_hidden, dragged);
         // A picture with a known shape doesn't get a frame taller than it is at this width, so
         // the boundary handle sits right under it. Like `cap`, never less than the least height.
+        let drawn_w = match &preview.body {
+            PreviewBody::Image { width, height, .. } => {
+                frame_w.min(actual_size(*width, *height, window.scale_factor()).width)
+            }
+            _ => frame_w,
+        };
         let frame_h = if info_hidden {
             cap
         } else {
-            hugged_frame_h(cap, frame_w, Self::content_size(&preview.body))
+            hugged_frame_h(cap, drawn_w, Self::content_size(&preview.body))
         };
         // The frame takes up to `frame_h` and gives height back in a short window, so the name and
         // details below it stay on screen. PDF pages fit the height it got (measured at the last
@@ -1794,7 +1788,7 @@ impl PreviewPane {
                                     Rc::clone(&self.previewer.scrollbar),
                                     Rc::clone(&self.previewer.hscrollbar),
                                 ),
-                                f32::from(shown.width) / f32::from(shown.height).max(1.),
+                                (shown, window.scale_factor()),
                                 &self.previewer.pane_select,
                             );
                             // A single slide with a thumbnail shows the picture.
@@ -2069,6 +2063,40 @@ pub(super) fn archive_summary(listing: &ArchiveListing) -> String {
     text
 }
 
+/// A picture of `width` by `height` pixels in a frame of size `frame`. Placed here as on Quick
+/// Look's stage, a small picture at its own size (#2559); GPUI sizes by the image's own ratio and
+/// portrait photos overflow.
+fn picture_body(
+    image: &Arc<gpui::RenderImage>,
+    (width, height): (u32, u32),
+    frame: gpui::Size<Pixels>,
+    scale: f32,
+) -> AnyElement {
+    let area = Bounds::new(Point::default(), frame);
+    let shown = shown_rect(area, width, height, scale);
+    let fitted = shown == fit_rect(area, width, height);
+    div()
+        .relative()
+        .size_full()
+        .child(
+            div()
+                .debug_selector(|| "preview-picture".to_owned())
+                .absolute()
+                .left(shown.origin.x)
+                .top(shown.origin.y)
+                .w(shown.size.width)
+                .h(shown.size.height)
+                .child(
+                    img(Arc::clone(image))
+                        .size_full()
+                        .object_fit(ObjectFit::Contain)
+                        // An icon would lose its corners.
+                        .when(fitted, |picture| picture.rounded(theme::r_8())),
+                ),
+        )
+        .into_any_element()
+}
+
 /// Loading: draw nothing for the first moment (most loads finish by then), then a few pulsing gray
 /// bars. Quieter than a "Loading…" line. No pulse when system animations are off.
 pub(super) fn loading_skeleton(since: std::time::Instant) -> AnyElement {
@@ -2175,7 +2203,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use rust_i18n::t;
 
     use super::detail_icon;
 

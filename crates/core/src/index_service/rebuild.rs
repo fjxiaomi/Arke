@@ -11,6 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime};
 
+use parking_lot::Mutex;
+
 use super::cache::walked_path;
 use super::{
     FULL_WALK_EVERY, IDLE_AFTER, OVER_BUDGET_RETRY, PROGRESS_TICK, Rebuild, Shared, merge_policy,
@@ -18,6 +20,27 @@ use super::{
 };
 use crate::index::{BuildRules, Index};
 use crate::journal::Cursor;
+
+/// A rebuild while it runs ([`Shared::last_build`]): it counts as taking forever, and as what it
+/// took once this is dropped.
+struct Building<'a> {
+    last: &'a Mutex<Option<(Instant, Duration)>>,
+    started: Instant,
+}
+
+impl<'a> Building<'a> {
+    fn start(last: &'a Mutex<Option<(Instant, Duration)>>) -> Self {
+        let started = Instant::now();
+        *last.lock() = Some((started, Duration::MAX));
+        Self { last, started }
+    }
+}
+
+impl Drop for Building<'_> {
+    fn drop(&mut self) {
+        *self.last.lock() = Some((Instant::now(), self.started.elapsed()));
+    }
+}
 
 impl Shared {
     /// What the current index leaves out.
@@ -95,6 +118,11 @@ impl Shared {
             self.schedule(reason, Instant::now());
             return;
         }
+        if !merges {
+            // From here on, not only once its thread runs: the rest of a burst that comes in
+            // parts belongs to this one, and doesn't ask for another after it.
+            *self.last_build.lock() = Some((Instant::now(), Duration::MAX));
+        }
         let weak = Arc::downgrade(self);
         spawn("index-build", &self.opts.thread_init, move || {
             if let Some(shared) = weak.upgrade() {
@@ -139,12 +167,15 @@ impl Shared {
         }
         // Drives of one hard disk take turns ([`super::BuildTurns`]): the others wait here. The
         // builds running share the memory budget.
+        let mut building = Building::start(&self.last_build);
         let disk = self.turns.disk(&self.opts.drives);
         self.step("rebuild: waiting for the other drives of its disk");
         let turn = disk.as_ref().map(|disk| disk.lock());
         if self.stopped.load(Ordering::Relaxed) {
             return;
         }
+        // What it takes, without the wait.
+        building.started = Instant::now();
         let running = super::Running::start(&self.turns.running);
         // Held for the whole build: a change of the exclusions meanwhile gets a build of its own.
         let next = self.next_rules.lock().take();
@@ -397,6 +428,7 @@ impl Shared {
         // The next build on this disk may start: this one's index is saved and in.
         drop(running);
         drop(turn);
+        drop(building);
         // Ready only now: the new index is in and the file it replaced is gone, so what comes
         // next (a search, a start of the service with the same files) sees this build's result.
         self.building.store(false, Ordering::Release);
@@ -685,8 +717,14 @@ impl Shared {
         true
     }
 
-    /// Records at once past which a rebuild is cheaper ([`merge_policy::burst_limit`]).
+    /// Records at once past which a rebuild is cheaper ([`merge_policy::burst_limit`]). No number
+    /// is while a rebuild runs, or until the last one's share of time has come
+    /// ([`merge_policy::share_ok`]): they are recorded one by one then.
     pub(super) fn burst_limit(&self) -> usize {
+        let last = *self.last_build.lock();
+        if last.is_some_and(|(ended, took)| !merge_policy::share_ok(ended.elapsed(), took)) {
+            return usize::MAX;
+        }
         let bytes = self.index.read().as_ref().map_or(0, |i| i.size_bytes());
         merge_policy::burst_limit(bytes)
     }

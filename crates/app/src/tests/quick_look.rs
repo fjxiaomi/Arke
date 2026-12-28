@@ -4,16 +4,10 @@
 
 //! GPUI tests for Quick Look's wheel and zoom, its folder list, its arrow keys and its size.
 
+use super::kit::previewed;
 use super::*;
 use crate::explorer::{PreviewBody, ViewMode};
 use gpui::{Modifiers, MouseButton, ScrollDelta, ScrollEvent, point, px};
-
-fn previewed(v: &Explorer, cx: &App) -> bool {
-    v.preview
-        .read(cx)
-        .shown()
-        .is_some_and(|p| !matches!(p.body, PreviewBody::Loading(_)))
-}
 
 /// A folder with a long text file and enough other items for the list to scroll.
 fn long_text_folder() -> Arc<FakeFs> {
@@ -46,7 +40,51 @@ fn long_text(cx: &mut TestAppContext) -> (Entity<Explorer>, &mut VisualTestConte
     (view, cx)
 }
 
-/// The wheel over Quick Look's stage: `lines` (negative = down), with `modifiers`.
+/// The pointer's shape once it is moved to `at` in the test's one window.
+pub(super) fn cursor_at(cx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>) -> String {
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    shown_cursor(cx)
+}
+
+/// The pointer's shape in the test's one window as it is now.
+pub(super) fn shown_cursor(cx: &mut VisualTestContext) -> String {
+    cx.run_until_parked();
+    let state = cx.cx.update(|cx| cx.debug_state());
+    state["windows"][0]["cursor_style"]
+        .as_str()
+        .unwrap_or("none")
+        .to_owned()
+}
+
+/// #2693: over the text's scrollbar the pointer is the arrow up to the card's edge, and a press
+/// there scrolls; the strip that sizes the card starts beside it.
+#[gpui::test]
+fn the_text_scrollbar_has_the_arrow_up_to_the_cards_edge(cx: &mut TestAppContext) {
+    let (view, cx) = long_text(cx);
+    let text = cx.debug_bounds("ql-text").expect("the text is drawn");
+    let across = |x: gpui::Pixels| point(text.right() - x, text.bottom() - px(20.));
+    assert_eq!(cursor_at(cx, across(px(20.))), "IBeam", "over the text");
+    for x in [0.5, 4., 11.] {
+        assert_eq!(cursor_at(cx, across(px(x))), "Arrow", "{x} from the edge");
+    }
+
+    cx.simulate_click(across(px(0.5)), Modifiers::none());
+    let offset = view.update(cx, |v, cx| {
+        v.preview.read(cx).previewer.look_scroll.offset().y
+    });
+    assert!(offset < px(0.), "a page down: {offset:?}");
+
+    let grip = cx.debug_bounds("ql-resize-right").expect("the right edge");
+    assert!(grip.left() >= text.right(), "{grip:?} beside {text:?}");
+    assert_eq!(cursor_at(cx, grip.center()), "ResizeColumn");
+    cx.simulate_click(grip.center(), Modifiers::none());
+    assert!(
+        view.update(cx, |v, _| v.quick_look.open),
+        "a click on the edge closes nothing"
+    );
+}
+
+/// The wheel over Quick Look's stage:`lines` (negative = down), with `modifiers`.
 fn wheel(cx: &mut VisualTestContext, lines: f32, modifiers: Modifiers) {
     let center = cx
         .debug_bounds("ql-stage")
@@ -609,10 +647,11 @@ fn left_and_right_step_through_the_items_in_quick_look(cx: &mut TestAppContext) 
     assert!(view.update(cx, |v, _| v.quick_look.open));
 }
 
-/// With the preview pane open, Up and Down in Quick Look over icons step by the columns the grid
-/// has beside the pane: the pane keeps its room, so the list behind doesn't reflow wider (#1483).
+/// Up and Down in Quick Look over icons go to the previous and next item too: the rows of the grid
+/// can't be seen behind it (#2774). The preview pane keeps its room meanwhile, so the list behind
+/// doesn't reflow wider (#1483).
 #[gpui::test]
-fn up_and_down_in_quick_look_keep_the_columns_the_pane_leaves(cx: &mut TestAppContext) {
+fn up_and_down_in_quick_look_step_through_the_icons(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_many(r"C:\many", 300);
     let (view, cx) = setup(cx, fs, Arc::new(FakeShell::default()), r"C:\many");
@@ -633,19 +672,25 @@ fn up_and_down_in_quick_look_keep_the_columns_the_pane_leaves(cx: &mut TestAppCo
         v.display.preview_pane = true;
         cx.notify();
     });
-    let cols = cols(cx);
-    assert!(1 < cols && cols < without, "the pane takes room: {cols}");
+    let beside = cols(cx);
+    assert!(
+        1 < beside && beside < without,
+        "the pane takes room: {beside}"
+    );
     view.update(cx, |v, cx| v.select_index(0, cx));
     cx.simulate_keystrokes("space");
     assert!(view.update(cx, |v, _| v.quick_look.open));
     cx.run_until_parked();
-    cx.simulate_keystrokes("down down");
+    cx.simulate_keystrokes("down down down up");
     cx.run_until_parked();
-    assert_eq!(
-        view.update(cx, |v, _| v.cursor),
-        Some(2 * cols),
-        "two rows down"
-    );
+    assert_eq!(view.update(cx, |v, _| v.cursor), Some(2), "item by item");
+    assert_eq!(cols(cx), beside, "the pane keeps its room");
+    // Closed, they go by rows again.
+    cx.simulate_keystrokes("escape");
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down");
+    assert_eq!(view.update(cx, |v, _| v.cursor), Some(2 + beside));
 }
 
 fn saved_look(cx: &mut VisualTestContext) -> (Option<u16>, Option<u16>) {

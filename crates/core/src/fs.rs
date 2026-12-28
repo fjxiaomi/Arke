@@ -408,6 +408,27 @@ pub fn replace_file(path: &Path, tmp: &Path, bytes: impl AsRef<[u8]>) -> io::Res
     std::fs::rename(tmp, path)
 }
 
+/// Gives the file or folder at `path` the date of change `time`, for a copy that is to keep its
+/// original's. A folder's changes with everything put into it, so it gets its date last.
+/// Background threads only.
+pub fn set_modified(path: &Path, time: SystemTime) -> io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        /// Only the dates are written.
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        /// What opening a folder takes.
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    #[cfg(not(windows))]
+    options.read(true);
+    options.open(path)?.set_modified(time)
+}
+
 /// Panics (debug builds) on file system calls from the UI thread.
 #[track_caller]
 pub(crate) fn debug_assert_not_ui_thread(op: &str, path: &Path) {
@@ -721,7 +742,10 @@ fn arm_watcher(
     }))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_family = "wasm")]
+use crate::told::arm_watcher;
+
+#[cfg(not(any(windows, target_family = "wasm")))]
 struct DirWatch(
     #[expect(
         dead_code,
@@ -730,12 +754,12 @@ struct DirWatch(
     notify::RecommendedWatcher,
 );
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_family = "wasm")))]
 impl crate::watches::Armed for DirWatch {
     fn close(self: Box<Self>) {}
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_family = "wasm")))]
 fn arm_watcher(
     path: &Path,
     mode: notify::RecursiveMode,

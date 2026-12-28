@@ -467,6 +467,37 @@ pub fn is_unconnected(root: &Path) -> bool {
     unavailable_drive(root).is_some()
 }
 
+/// Whether Windows has the connection of the mapped drive `root` (`Z:\`) down as lost. It has that
+/// too of one it closed itself for not being used, which the next access opens again: only a drive
+/// that also didn't answer is out of reach. From Windows' own record, for its own file sharing;
+/// false for the drives of other network clients. No network access.
+pub fn is_connection_lost(root: &Path) -> bool {
+    use windows::Win32::NetworkManagement::NetManagement::{
+        NetApiBufferFree, NetUseGetInfo, USE_INFO_1, USE_OK,
+    };
+    const NERR_SUCCESS: u32 = 0;
+    let Some((letter, _)) = drive_letter(root) else {
+        return false;
+    };
+    // Both functions are in netapi32.dll, which a stripped Windows can lack.
+    if !crate::windows::dll::system_dll("netapi32.dll") {
+        return false;
+    }
+    let name = wide(format!("{letter}:"));
+    let mut buf: *mut u8 = std::ptr::null_mut();
+    // SAFETY: name is NUL-terminated and outlives the call; buf is a valid out pointer.
+    let status =
+        unsafe { NetUseGetInfo(PCWSTR::null(), PCWSTR(name.as_ptr()), 1, Some(&raw mut buf)) };
+    if status != NERR_SUCCESS || buf.is_null() {
+        return false;
+    }
+    // SAFETY: the call succeeded, so buf holds a USE_INFO_1, which has no invalid values.
+    let state = unsafe { buf.cast::<USE_INFO_1>().read_unaligned() }.ui1_status;
+    // SAFETY: buf was allocated by NetUseGetInfo and is not used after this.
+    unsafe { NetApiBufferFree(Some(buf.cast())) };
+    state != USE_OK
+}
+
 /// The drive letter of `path` if it's on a mapped drive Windows remembers but hasn't connected:
 /// after a restart, a mapped drive stays "unavailable" until something reconnects it (File
 /// Explorer does when it's opened). No network access.
@@ -495,20 +526,41 @@ fn reconnect_drive(letter: char) -> std::io::Result<()> {
     let result = unsafe {
         WNetRestoreSingleConnectionW(HWND::default(), PCWSTR(device.as_ptr()), false.into())
     };
+    let mapping = connection_of(letter).0;
+    reconnect_ended(letter, result, mapping, super::devnotify::tell_changed)
+}
+
+/// Windows answered `result` to reconnecting drive `letter`, whose mapping it now gives as
+/// `mapping` ([`connection_of`]). `tell` has what lists drives read them again.
+///
+/// The letter is in use for as long as Windows tries, which for a server that is away takes many
+/// seconds. A drive disconnected during that is forgotten at once, but its letter only goes when
+/// the try ends, with no notice from Windows: until told, the lists kept it, as a drive without a
+/// name.
+fn reconnect_ended(
+    letter: char,
+    result: u32,
+    mapping: WIN32_ERROR,
+    tell: impl FnOnce(),
+) -> std::io::Result<()> {
     if result == 0 {
         log::info!("reconnected mapped drive {letter}:");
-        super::devnotify::tell_changed();
-        Ok(())
-    } else if connection_of(letter).0 == WIN32_ERROR(0) {
+        tell();
+        return Ok(());
+    }
+    if mapping == WIN32_ERROR(0) {
         // Asked for twice at once (the tree and the list), or another program was faster.
         log::info!("mapped drive {letter}: was connected meanwhile");
-        Ok(())
-    } else {
-        log::info!("reconnecting mapped drive {letter}: failed: error {result}");
-        Err(std::io::Error::from_raw_os_error(
-            i32::try_from(result).unwrap_or(i32::MAX),
-        ))
+        return Ok(());
     }
+    log::info!("reconnecting mapped drive {letter}: failed: error {result}");
+    if mapping != WIN32_ERROR(ERROR_CONNECTION_UNAVAIL) {
+        log::info!("mapped drive {letter}: was disconnected meanwhile");
+        tell();
+    }
+    Err(std::io::Error::from_raw_os_error(
+        i32::try_from(result).unwrap_or(i32::MAX),
+    ))
 }
 
 /// Name of a mapped network drive as File Explorer shows it (without the trailing `(X:)`):
@@ -782,6 +834,10 @@ pub fn disconnect(drive: &Path) -> Result<(), NetError> {
     let result =
         unsafe { WNetCancelConnection2W(PCWSTR(name.as_ptr()), CONNECT_UPDATE_PROFILE, false) };
     let forgotten = result == WIN32_ERROR(ERROR_NOT_CONNECTED) && !is_unconnected(drive);
+    if forgotten {
+        // Its letter may still be in use, while it is being reconnected ([`reconnect_ended`]).
+        log::info!("{}: wasn't connected, forgotten", drive.display());
+    }
     if result == WIN32_ERROR(0) || forgotten {
         Ok(())
     } else {
@@ -953,6 +1009,24 @@ mod tests {
             &["mpr.dll", "netapi32.dll"],
             "after the gated calls",
         );
+    }
+
+    /// A drive disconnected while Windows still tried to reach its server keeps its letter until
+    /// the try ends: what lists drives is told then, or its row would stay. One that only
+    /// couldn't be reached is still there, unconnected.
+    #[test]
+    fn a_drive_disconnected_while_it_was_reconnected_leaves_the_lists() {
+        const BAD_NET_PATH: u32 = 53;
+        const NOT_CONNECTED: u32 = 2250;
+        let end = |result: u32, mapping: u32| {
+            let told = std::cell::Cell::new(false);
+            let answer = reconnect_ended('V', result, WIN32_ERROR(mapping), || told.set(true));
+            (answer.is_ok(), told.get())
+        };
+        assert_eq!(end(BAD_NET_PATH, NOT_CONNECTED), (false, true), "gone");
+        assert_eq!(end(BAD_NET_PATH, ERROR_CONNECTION_UNAVAIL), (false, false));
+        assert_eq!(end(BAD_NET_PATH, 0), (true, false), "connected meanwhile");
+        assert_eq!(end(0, 0), (true, true));
     }
 
     #[test]

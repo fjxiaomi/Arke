@@ -13,11 +13,8 @@ use gpui::{App, Context, Entity, Focusable, KeyDownEvent, Window};
 
 use super::sides::{Pair, Slot};
 use super::{CloseTab, NewTab, NewWindow, NextTab, PrevTab, ReopenClosedTab, Tab, Workspace, home};
-use crate::explorer::Explorer;
+use crate::explorer::{Explorer, Printers};
 use crate::settings::{SessionPage, SessionSearch, SessionTab, SettingsStore};
-
-/// Closed tabs remembered for Ctrl+Shift+T. Tabs closed together count as one.
-const CLOSED_TABS_MAX: usize = 20;
 
 /// What a pane takes with it when its tab comes back, reopened or in another window.
 pub(super) struct KeptPane {
@@ -147,7 +144,9 @@ impl Workspace {
             }
             return;
         }
-        self.open_tab(path, at, activate, window, cx);
+        let at = self.insert_tab(path, at, activate, window, cx);
+        let view = self.tabs[at].view().clone();
+        view.update(cx, |e, _| e.printers = Printers::HandOver);
     }
 
     /// Opens `path` in a new tab from the content of tab `opener`: it goes right after that tab,
@@ -464,7 +463,7 @@ impl Workspace {
     /// Records a tab about to close, for Ctrl+Shift+T.
     pub(super) fn remember_closed(&mut self, ix: usize, cx: &App) {
         if let Some(closed) = self.closed_tab(ix, cx) {
-            self.push_closed(closed);
+            self.closed.push(closed);
         }
     }
 
@@ -505,19 +504,6 @@ impl Workspace {
         })
     }
 
-    /// Adds a closed tab as the newest, letting the oldest go past [`CLOSED_TABS_MAX`], with the
-    /// ones closed together with it.
-    fn push_closed(&mut self, closed: ClosedTab) {
-        let last = |c: &ClosedTab| c.together == Together::Last;
-        let sets = self.closed.iter().filter(|c| last(c)).count();
-        if last(&closed) && sets >= CLOSED_TABS_MAX {
-            let rest = self.closed.iter().skip(1);
-            let oldest = 1 + rest.take_while(|c| !last(c)).count();
-            self.closed.drain(..oldest);
-        }
-        self.closed.push(closed);
-    }
-
     /// Closes the tabs `ids`, replaced by others: one Ctrl+Shift+T brings them all back. The
     /// caller says which tab is shown then.
     pub(super) fn close_replaced(&mut self, ids: &[u64], cx: &mut Context<Self>) {
@@ -530,7 +516,7 @@ impl Workspace {
                 continue;
             }
             if let Some(closed) = self.closed_tab(ix, cx) {
-                self.push_closed(ClosedTab {
+                self.closed.push(ClosedTab {
                     together,
                     shown: Some(id) == front,
                     ..closed
@@ -1012,7 +998,7 @@ impl Workspace {
         let side = side.min(1);
         if let Some(kept) = KeptPane::of(tab.panes[side].view.read(cx)) {
             // Reopens next to the tab, on the side it was on.
-            self.push_closed(ClosedTab {
+            self.closed.push(ClosedTab {
                 panes: vec![kept],
                 at: tab_ix + side,
                 active_pane: 0,

@@ -99,6 +99,22 @@ const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 /// Hidden attribute bit.
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 
+/// Printer queue (the type in the low byte of [`Share::kind`]).
+const STYPE_PRINTQ: u32 = 1;
+
+/// Whether `path` is a `\\server` that shares printers and no folder (hidden `$` ones aside, such
+/// as a print server's `print$` with its drivers): File Explorer lists the printers, Arke folders
+/// only, so it is File Explorer's to show (#2142). Asks the server; call from a background thread.
+pub fn printers_only(probe: &dyn NetProbe, path: &Path) -> bool {
+    let Some(server) = share_server(path) else {
+        return false;
+    };
+    probe.shares(server).is_ok_and(|shares| {
+        let of = |kind: u32| shares.iter().filter(move |s| s.kind & STYPE_MASK == kind);
+        of(STYPE_PRINTQ).next().is_some() && of(STYPE_DISKTREE).all(|s| s.name.ends_with('$'))
+    })
+}
+
 /// The server of a bare server path, `\\server` or `\\server\` (no share). `None` for anything
 /// else, including device paths (`\\?\`, `\\.\`). String handling only.
 pub fn bare_server(path: &Path) -> Option<&str> {
@@ -618,6 +634,40 @@ mod tests {
         assert!(is_webdav_location(Path::new(r"\\h@SSL\DavWWWRoot"), |_| {
             None
         }));
+    }
+
+    /// #2142: a server with printers and no folder of its own is File Explorer's.
+    #[test]
+    #[cfg_attr(not(windows), ignore = "UNC paths")]
+    fn a_print_server_is_told_from_a_file_server() {
+        struct Server(Vec<(&'static str, u32)>);
+        impl NetProbe for Server {
+            fn unc(&self, _path: &Path) -> Option<PathBuf> {
+                None
+            }
+            fn reach(&self, _server: &str) -> Reach {
+                Reach::Unknown
+            }
+            fn shares(&self, _server: &str) -> io::Result<Vec<Share>> {
+                Ok(self
+                    .0
+                    .iter()
+                    .map(|&(name, kind)| Share {
+                        name: name.into(),
+                        kind,
+                    })
+                    .collect())
+            }
+        }
+        let is = |shares: &[(&'static str, u32)], path: &str| {
+            printers_only(&Server(shares.to_vec()), Path::new(path))
+        };
+        // Administrative shares carry the special bit.
+        let printers = [("Laser", 1), ("print$", 0), ("IPC$", 0x8000_0003)];
+        assert!(is(&printers, r"\\print"));
+        assert!(!is(&printers, r"\\print\Laser"));
+        assert!(!is(&[("Laser", 1), ("docs", 0)], r"\\nas"));
+        assert!(!is(&[("IPC$", 0x8000_0003)], r"\\empty"));
     }
 
     #[test]

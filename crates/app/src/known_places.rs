@@ -108,7 +108,6 @@ impl KnownMap {
     }
 
     /// Which known folder `path` is, wherever the user put it.
-    #[cfg(test)]
     pub(crate) fn kind_of(&self, path: &Path) -> Option<KnownFolder> {
         self.item(path).map(|i| i.kind)
     }

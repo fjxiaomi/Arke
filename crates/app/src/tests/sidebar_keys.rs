@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
 
+use super::kit::{draw_until as settle, key, refresh};
 use super::*;
 use crate::shell::{Place, PlaceKind};
 
@@ -71,31 +72,6 @@ fn window_following(
     (ws, cx)
 }
 
-fn refresh(cx: &mut VisualTestContext) {
-    for _ in 0..3 {
-        cx.update(|window, _| window.refresh());
-        cx.run_until_parked();
-    }
-}
-
-fn settle(
-    cx: &mut VisualTestContext,
-    what: &str,
-    mut done: impl FnMut(&mut VisualTestContext) -> bool,
-) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !done(cx) {
-        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
-        refresh(cx);
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-fn key(cx: &mut VisualTestContext, keys: &str) {
-    cx.simulate_keystrokes(keys);
-    refresh(cx);
-}
-
 fn region(_ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> &'static str {
     keyboard_region(cx)
 }
@@ -114,7 +90,7 @@ pub(super) fn keyboard_stop(cx: &mut VisualTestContext) -> String {
     if holder.made_as("sidebar") {
         return "sidebar".to_owned();
     }
-    if holder.made_as("pane-row") {
+    if holder.made_as("pane-row") || holder.made_as("recycle-commands") {
         let on = screen
             .focused()
             .filter(|n| n.id() != holder.id())

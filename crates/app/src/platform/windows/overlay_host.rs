@@ -16,6 +16,8 @@
 //! - A process with nothing to do for [`IDLE`] ends; the next request starts another. A PC with no
 //!   such component never starts one.
 //! - The processes belong to the job object that ends them with Arke.
+//! - No component is asked about an item that is online-only by the time it would be: some read
+//!   the file, which downloads it (#2836).
 //!
 //! Transport is one JSON message per line over stdin/stdout (`host_pipe.rs`).
 
@@ -121,7 +123,10 @@ pub(crate) fn run() {
             Ask::Marks(items) => Answer::Marks(
                 items
                     .iter()
-                    .map(|(path, attributes)| marks.as_ref()?.of(path, *attributes))
+                    .map(|(path, listed)| {
+                        let attributes = overlays::attributes_now(path, *listed)?;
+                        marks.as_ref()?.of(path, attributes)
+                    })
                     .collect(),
             ),
         };
@@ -475,7 +480,7 @@ fn spawn(px: u32) -> std::io::Result<Host> {
         env: "ARKE_OVERLAY_HOST_CHILD",
     };
     let mut command = host_pipe::host_command(&[HOST_ARG], &STAND_IN)?;
-    let mut child = crate::platform::sys::as_background_helper(&mut command).spawn()?;
+    let mut child = crate::platform::sys::start_background_helper(&mut command)?;
     crate::platform::sys::end_with_arke(&child);
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         let _ = child.kill();
@@ -551,6 +556,38 @@ mod tests {
         };
         let wide = wide.into_iter().next().flatten().expect("a mark");
         assert_eq!(wide.size(0).width.0, 32);
+    }
+
+    /// #2836: a file that became online-only since it was listed isn't asked about; once it is
+    /// back on this PC it is.
+    #[test]
+    fn a_file_online_only_by_now_is_not_asked_about() {
+        use crate::shell::Shell as _;
+        const OFFLINE: u32 = 0x1000;
+        let dir = tempfile::tempdir().expect("a folder");
+        let file = dir.path().join("locked.txt");
+        std::fs::write(&file, "text").expect("a file");
+        let program = program();
+        let has_mark = |listed| {
+            let MarksAnswer::Marks(marks) = program.marks(&[(file.clone(), listed)], 16) else {
+                panic!("no answer");
+            };
+            marks[0].is_some()
+        };
+        assert!(has_mark(0));
+        let shell = crate::platform::windows::WinShell;
+        let paths = [file.clone()];
+        shell.set_attributes(&paths, OFFLINE, 0).expect("offline");
+        assert!(!has_mark(0));
+        shell.set_attributes(&paths, 0, OFFLINE).expect("back");
+        assert!(
+            has_mark(OFFLINE),
+            "it is here now, whatever the listing says"
+        );
+        // One that is gone goes by its listing.
+        std::fs::remove_file(&file).expect("removed");
+        assert!(has_mark(0));
+        assert!(!has_mark(OFFLINE));
     }
 
     #[test]

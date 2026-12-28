@@ -14,10 +14,10 @@ use gpui::{
     AnyElement, App, Context, IntoElement, ParentElement as _, Pixels, Point, SharedString, Styled,
     Window, div,
 };
-use rust_i18n::t;
 
 use super::Workspace;
-use super::sidebar::{Root, folder_or_root};
+use super::sidebar::{Root, page_or_root};
+use crate::assets::Icon;
 use crate::theme::{self, UiFont as _};
 
 /// The dragged tab beside the pointer, while it is outside the window.
@@ -98,6 +98,11 @@ impl Workspace {
             return;
         }
         let title = self.dragged_tab_title(from, cx);
+        let page = self.tabs.get(from).and_then(|tab| {
+            let view = tab.view();
+            self.page_icon(view.entity_id())
+                .or_else(|| view.read(cx).shows_shelf().then_some(Icon::Shelf))
+        });
         let root = self.dragged_tab_root(from, cx);
         let ghost = TabGhost {
             popup: Rc::default(),
@@ -113,7 +118,7 @@ impl Workspace {
                 crate::popup::pass_mouse_through(window);
                 Some(ghost_chip(
                     title.clone(),
-                    root.as_ref(),
+                    page_or_root(page, root.as_ref()),
                     hint.borrow().clone(),
                 ))
             })
@@ -194,20 +199,20 @@ impl Workspace {
             .into()
     }
 
-    /// The drive or server a tab's active side is on, if it is on one.
+    /// The drive, server or known folder a tab's active side is on, if it is on one.
     fn dragged_tab_root(&self, ix: usize, cx: &App) -> Option<Root> {
         let view = self.tabs.get(ix)?.view();
         if self.page_title(view.entity_id()).is_some() {
             return None;
         }
-        let places = &self.active_view().read(cx).places;
-        Root::of(view.read(cx).display_path()?, places)
+        let active = self.active_view().read(cx);
+        Root::of(view.read(cx).display_path()?, &active.places, &active.known)
     }
 }
 
-/// The dragged tab as drawn beside the pointer: like the drag image inside the window (`root`: the
-/// drive or server it is on), with what letting go there does under it.
-fn ghost_chip(title: SharedString, root: Option<&Root>, hint: SharedString) -> AnyElement {
+/// The dragged tab as drawn beside the pointer: like the drag image inside the window (`icon`: of
+/// its page, or of the folder, drive or server it is on), with what letting go there does under it.
+fn ghost_chip(title: SharedString, icon: AnyElement, hint: SharedString) -> AnyElement {
     div()
         .flex()
         .flex_col()
@@ -225,7 +230,7 @@ fn ghost_chip(title: SharedString, root: Option<&Root>, hint: SharedString) -> A
                 .gap(theme::s_8())
                 .text_size(theme::fs_14())
                 .text_color(theme::text())
-                .child(folder_or_root(root))
+                .child(icon)
                 .child(title),
         )
         .child(

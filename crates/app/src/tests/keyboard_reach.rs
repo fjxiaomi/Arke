@@ -22,6 +22,7 @@
 
 use std::collections::BTreeSet;
 
+use super::kit::press;
 use super::screen::{self, Node, Screen};
 use super::*;
 
@@ -62,12 +63,6 @@ const COMPOSITE: &[&str] = &[
     "Toolbar",
     "Tree",
 ];
-
-/// Presses and releases `key`: GPUI presses a focused control on the release of Space or Enter.
-fn press(cx: &mut VisualTestContext, key: &'static str) {
-    cx.simulate_keystrokes(key);
-    super::dialog_keys::release(cx, key);
-}
 
 fn disabled(node: &Node<'_>) -> bool {
     node.json()["aria"]["disabled"].as_bool() == Some(true)
@@ -322,7 +317,13 @@ fn on_a_file(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
 /// The keyboard on the pane row's button named `name` (F6 from the list, then the arrows).
 fn row_to(ws: &Entity<Workspace>, cx: &mut VisualTestContext, name: &str) {
     on_a_file(ws, cx);
-    // F6 until the pane row, however many areas come before it (no sidebar tree when it is
+    to_bar_button(cx, name);
+}
+
+/// From the list, a folder's or the Recycle Bin's: the keyboard on the button named `name` of the
+/// row of buttons above it.
+pub(super) fn to_bar_button(cx: &mut VisualTestContext, name: &str) {
+    // F6 until the row, however many areas come before it (no sidebar tree when it is
     // collapsed).
     for _ in 0..6 {
         cx.simulate_keystrokes("f6");
@@ -340,7 +341,7 @@ fn row_to(ws: &Entity<Workspace>, cx: &mut VisualTestContext, name: &str) {
         }
         cx.simulate_keystrokes("right");
     }
-    panic!("the pane row has no {name} button");
+    panic!("the row has no {name} button");
 }
 
 fn open_recycle_page(_: &Entity<Workspace>, cx: &mut VisualTestContext) {
@@ -507,7 +508,17 @@ const SURFACES: &[Surface] = &[
             row_to(ws, cx, &t!("view.sort"));
             press(cx, "enter");
         },
-        sources: &["dialog-role:explorer/sortopts.rs"],
+        sources: &["dialog-role:explorer/sort_flyout.rs"],
+    },
+    Surface {
+        name: "Recycle Bin sort flyout",
+        kind: Kind::Dialog,
+        open: |ws, cx| {
+            open_recycle_page(ws, cx);
+            to_bar_button(cx, &t!("view.sort"));
+            press(cx, "enter");
+        },
+        sources: &["dialog-role:explorer/sort_flyout.rs"],
     },
     Surface {
         name: "view options flyout",
@@ -544,7 +555,7 @@ const SURFACES: &[Surface] = &[
             open_recycle_page(ws, cx);
             cx.simulate_keystrokes("down shift-f10");
         },
-        sources: &["menu:recycle_bin.rs"],
+        sources: &[],
     },
     Surface {
         name: "sidebar menu",
@@ -1009,7 +1020,7 @@ fn press_in(
 
 /// Flyouts a press leaves open on the same choices: their choices are pressed one after the other
 /// in one window for each key ([`press_along`]), not each in a window of its own.
-const STAYS_OPEN: &[&str] = &["sort flyout"];
+const STAYS_OPEN: &[&str] = &["sort flyout", "Recycle Bin sort flyout"];
 
 /// Buttons that open Windows' own dialog, which a screen reader reads and the tests' shell
 /// doesn't have.
@@ -1435,6 +1446,7 @@ keyboard_reach_tests! {
     tag_list_by_keyboard => "list of tags",
     quick_look_by_keyboard => "Quick look",
     sort_flyout_by_keyboard => "sort flyout",
+    recycle_sort_flyout_by_keyboard => "Recycle Bin sort flyout",
     view_options_by_keyboard => "view options flyout",
     file_menu_by_keyboard => "file menu",
     home_menu_by_keyboard => "Home menu",

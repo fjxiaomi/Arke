@@ -5,6 +5,7 @@
 //! GPUI tests for selecting a preview's text with the mouse and copying it (#273), and for folding
 //! the preview pane's details away so the preview takes their room (#180).
 
+use super::kit::{bounds as drawn, click_at as click};
 use super::*;
 use crate::explorer::{PreviewBody, TogglePreviewDetails};
 use crate::settings::SettingsStore;
@@ -50,13 +51,6 @@ fn is_markdown(body: &PreviewBody) -> bool {
     matches!(body, PreviewBody::Markdown(..))
 }
 
-/// Where `selector` was drawn in the last frame.
-fn drawn(cx: &mut VisualTestContext, selector: &str) -> Bounds<Pixels> {
-    let id: &'static str = selector.to_owned().leak();
-    cx.debug_bounds(id)
-        .unwrap_or_else(|| panic!("{selector} should be drawn"))
-}
-
 /// Line `ix` of the text preview's row.
 fn line(cx: &mut VisualTestContext, ix: usize) -> Bounds<Pixels> {
     drawn(cx, &format!("preview-line-{ix}"))
@@ -88,12 +82,6 @@ fn drag(cx: &mut VisualTestContext, from: Point<Pixels>, to: Point<Pixels>) {
     cx.run_until_parked();
 }
 
-fn click(cx: &mut VisualTestContext, at: Point<Pixels>) {
-    cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
-    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
-    cx.run_until_parked();
-}
-
 /// What the preview's copy put on the clipboard, once it has.
 fn copied(shell: &FakeShell) -> String {
     wait_shell("the text on the clipboard", || {
@@ -122,6 +110,33 @@ fn a_drag_over_lines_selects_them_and_ctrl_c_copies_the_text(cx: &mut TestAppCon
     cx.run_until_parked();
     cx.simulate_keystrokes("ctrl-c");
     assert_eq!(copied(&shell), NOTES.replace('\n', "\r\n"));
+}
+
+/// #2693: over the scrollbars at the text's right and along its bottom the pointer is the arrow,
+/// not the text's, and it stays that while the thumb is dragged off its track.
+#[gpui::test]
+fn the_scrollbars_over_text_have_the_arrow(cx: &mut TestAppContext) {
+    use super::quick_look::{cursor_at, shown_cursor};
+    let row = (0..60).map(|c| format!("column_{c}")).collect::<Vec<_>>();
+    let body = vec![row.join(","); 200].join("\n");
+    let shell = Arc::new(FakeShell::default());
+    let (_view, cx) = previewed(cx, shell, "wide.csv", &body, is_text);
+    let text = drawn(cx, "pane-text");
+    assert_eq!(cursor_at(cx, text.center()), "IBeam", "over the text");
+    for off in [px(1.), px(11.)] {
+        let right = point(text.right() - off, text.center().y);
+        assert_eq!(cursor_at(cx, right), "Arrow", "the bar at the right");
+        let bottom = point(text.center().x, text.bottom() - off);
+        assert_eq!(cursor_at(cx, bottom), "Arrow", "the bar along the bottom");
+    }
+
+    // The thumb is at the top of its track.
+    let thumb = point(text.right() - px(4.), text.top() + px(4.));
+    cx.simulate_mouse_down(thumb, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(text.center(), MouseButton::Left, Modifiers::none());
+    assert_eq!(shown_cursor(cx), "Arrow", "dragged over the text");
+    cx.simulate_mouse_up(text.center(), MouseButton::Left, Modifiers::none());
+    assert_eq!(cursor_at(cx, text.center()), "IBeam", "let go");
 }
 
 /// A double click takes the word under the pointer.

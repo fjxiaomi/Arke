@@ -15,7 +15,7 @@ use gpui::App;
 
 use crate::app_windows::{
     Asked, bring_to_front, home_folder, last_window, last_window_here, open_explorer_window,
-    open_in_front,
+    open_in_front, windows_last_used_first,
 };
 use crate::bench::Bench;
 use crate::cli::Args;
@@ -186,6 +186,22 @@ pub(crate) fn hand_back(target: &str) -> Repeat {
     verdict
 }
 
+/// `path` was asked for, in Arke or by another program: a server that shares only printers is given
+/// to `hand`, which opens File Explorer on it (#2142, #2758). Anything else, and a server that
+/// doesn't say, stays Arke's. Asks the server: not for the UI thread.
+pub(crate) fn hand_over_print_server(
+    probe: &dyn arke_core::net::NetProbe,
+    path: &Path,
+    hand: impl FnOnce(&str),
+) {
+    if arke_core::net::printers_only(probe, path)
+        && let Some(server) = path.to_str()
+    {
+        log::info!("{server} shares only printers, opening it in File Explorer");
+        hand(server);
+    }
+}
+
 /// Answers one request of "Open folders in Arke" ([`open_taken_over`]). A folder taken without
 /// looking ([`platform::takeover::OpenRequest::unchecked`]) is looked at off the
 /// UI thread first ([`open_unchecked`]) and answered once that is done; requests after it don't
@@ -251,16 +267,15 @@ async fn open_unchecked(
         return cx.update(|cx| open_taken_over(cx, services, request));
     };
     let started = Instant::now();
-    let (tx, rx) = flume::bounded(1);
     let (fs, path) = (Arc::clone(&services.fs), folder.clone());
-    explorer::spawn_thread("takeover-check", move || {
-        let _ = tx.send(fs.stat(&path).map(|entry| entry.is_dir_like()));
+    let checked = crate::ask::on_thread("takeover-check", move || {
+        fs.stat(&path).map(|entry| entry.is_dir_like())
     });
-    let why = match rx.recv_async().await {
-        Ok(Ok(true)) => None,
-        Ok(Ok(false)) => Some("not a folder".to_owned()),
-        Ok(Err(err)) => Some(err.to_string()),
-        Err(_) => Some("the check did not finish".to_owned()),
+    let why = match checked.await {
+        Some(Ok(true)) => None,
+        Some(Ok(false)) => Some("not a folder".to_owned()),
+        Some(Err(err)) => Some(err.to_string()),
+        None => Some("the check did not finish".to_owned()),
     };
     let ms = started.elapsed().as_millis();
     if let Some(why) = why {
@@ -561,10 +576,9 @@ pub(crate) fn search_computer(cx: &mut App, text: String) {
 /// collects what the caller selects (`platform/src/windows/openinfolder.rs`) and forwards it to the running Arke.
 pub(crate) fn shell_window(args: &Args) -> Option<platform::takeover::ShowInFolder> {
     let folder = args.path.as_ref().filter(|p| p.is_absolute())?;
-    // `--new-window` is Arke's own "Open in new window": no caller selects anything.
+    // With `--new-window` too: Windows may run "Open in new window" for "Show in folder" (#3060).
     if args.background
         || args.quit
-        || args.new_window
         || args.page.is_some()
         || args.bench.is_some()
         || std::env::var_os("ARKE_NO_SHELL_WINDOW").is_some()
@@ -605,7 +619,9 @@ fn args_as_paths(
     .collect()
 }
 
-/// Selects `items` in the newest window that shows (or is loading) their folder, or opens one.
+/// Selects `items` in a window that shows (or is loading) their folder, or opens one. The window
+/// used last is asked first: "Show in folder" just opened the folder there, and an older window
+/// that shows it too would take the selection and the front from it (#3065).
 pub(crate) fn select_items(
     cx: &mut App,
     services: &Services,
@@ -621,10 +637,7 @@ pub(crate) fn select_items(
         return false;
     }
     let shown: Vec<Arc<str>> = names.iter().map(|n| Arc::from(n.as_str())).collect();
-    for handle in cx.windows().into_iter().rev() {
-        let Some(workspace) = handle.downcast::<Workspace>() else {
-            continue;
-        };
+    for workspace in windows_last_used_first(cx) {
         let done = workspace.update(cx, |workspace, window, cx| {
             let done = workspace.active_view().update(cx, |view, cx| {
                 view.select_in_folder(folder, shown.clone(), cx)

@@ -125,6 +125,41 @@ fn a_deleted_folder_is_not_followed(cx: &mut TestAppContext) {
     });
 }
 
+/// Another program deletes the folder that holds the ones two tabs show: both go up to the
+/// nearest folder still there, the tab behind too. A folder that is still there is not left,
+/// whatever the notice says (#2605).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn a_deleted_parent_is_left_by_every_tab(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\t", vec![dir("1"), dir("3")]);
+    fs.insert_dir(r"C:\t\1", vec![dir("2")]);
+    fs.insert_dir(r"C:\t\1\2", vec![file("f.txt", 1)]);
+    fs.insert_dir(r"C:\t\3", vec![file("g.txt", 1)]);
+    let (ws, cx) = setup_workspace(cx, Arc::clone(&fs), r"C:\t\1\2");
+    let behind = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &behind, "load", loaded(r"C:\t\1\2"));
+    for path in [r"C:\t\3", r"C:\t\1\2"] {
+        ws.update_in(cx, |ws, window, cx| {
+            let at = ws.tab_views().count();
+            ws.open_tab(PathBuf::from(path), at, true, window, cx);
+        });
+        let view = ws.update(cx, |ws, _| ws.active_view().clone());
+        wait_until(cx, &view, path, loaded(path));
+    }
+    let views: Vec<_> = ws.update(cx, |ws, _| ws.tab_views().cloned().collect());
+
+    fs.remove_dir(Path::new(r"C:\t\1"));
+    for gone in [r"C:\t\1", r"C:\t\3"] {
+        cx.cx.update(|cx| {
+            crate::workspace::folder_gone_everywhere(PathBuf::from(gone), cx);
+        });
+    }
+    wait_until(cx, &views[0], "the tab behind", loaded(r"C:\t"));
+    wait_until(cx, &views[2], "the tab shown", loaded(r"C:\t"));
+    wait_until(cx, &views[1], "still there", loaded(r"C:\t\3"));
+}
+
 /// However a folder is renamed in Arke (in the list, with several others, as administrator, or
 /// by undoing or redoing that), a pinned tab behind that shows it follows, and so does the
 /// favorite, with the name the user gave it. The system's notices, which tests don't have, only
@@ -220,5 +255,10 @@ fn every_rename_is_followed_by_tabs_and_favorites(cx: &mut TestAppContext) {
         );
         let given = settings.favorite_names.get(&crate::place_names::key(&now));
         assert_eq!(given.map(String::as_str), Some("Work"), "its name, {how}");
+        assert_eq!(
+            session_state(cx).recent.first(),
+            Some(&now),
+            "the folder visited last, {how}"
+        );
     }
 }

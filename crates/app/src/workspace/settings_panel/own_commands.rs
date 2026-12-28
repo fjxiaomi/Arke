@@ -16,7 +16,6 @@ use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, EntityInputHandler as _, FocusHandle,
     Focusable as _, SharedString, Subscription, Window, canvas, div, img, prelude::*, svg,
 };
-use rust_i18n::t;
 
 use super::rows::{card_min_h, group, row_desc, row_icon, row_text, set, text_button};
 use super::{Browse, Page, SettingsEvent, SettingsPanel, stop_handle};
@@ -201,9 +200,9 @@ pub(super) fn draw(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement 
 /// One command: its program's icon, its name over its command line, and Edit and Remove.
 fn command_row(command: &CustomCommand, cx: &mut Context<SettingsPanel>) -> AnyElement {
     let icon = match crate::menu_pin_looks::icon(command.key()) {
-        Some(image) => row_icon(Icon::Bolt, theme::clear())
+        Some(icon) => row_icon(Icon::Bolt, theme::clear())
             .relative()
-            .child(img(image).absolute().size(theme::icon())),
+            .child(img(icon.shown()).absolute().size(theme::icon())),
         None => row_icon(Icon::Bolt, theme::text_muted()),
     };
     let (edit, gone) = (command.id.clone(), command.id.clone());
@@ -639,8 +638,9 @@ impl SettingsPanel {
                 if asked.borrow().get(key) != Some(&run) {
                     continue;
                 }
-                if let Some(image) = crate::media::to_render_image(icon) {
-                    crate::menu_pin_looks::remember(key, Some(&image), false);
+                let image = crate::media::to_render_image(icon);
+                if let Some(icon) = image.map(crate::media::MenuIcon::new) {
+                    crate::menu_pin_looks::remember(key, Some(&icon), false);
                     let _ = this.update(cx, |_, cx| cx.notify());
                 }
             }
