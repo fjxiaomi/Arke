@@ -350,7 +350,12 @@ impl Explorer {
         entry: &Entry,
         marks: &Marks,
     ) -> Decoration {
-        Decoration::of(k, entry, self.shown_name_of(entry), marks)
+        // 回收站也调用通用构造方法，只有浏览窗格能够查询当前目录的仓库状态。
+        let mut decor = Decoration::of(k, entry, self.shown_name_of(entry), marks);
+        if marks.repository {
+            decor.repository = self.repository.status(&entry.name);
+        }
+        decor
     }
 }
 
@@ -411,11 +416,7 @@ impl Decoration {
             shortcut: entry.extension() == "lnk",
             app: marks.apps.get(k).cloned().flatten(),
             cloud: marks.cloud.of(entry),
-            repository: if marks.repository {
-                self.repository.status(&entry.name)
-            } else {
-                None
-            },
+            repository: None,
             version: marks.versions.get(&entry.name).copied(),
             programs: marks.programs.get(k).cloned().unwrap_or_default(),
             locked: marks.locked.get(k).copied().unwrap_or(false),
